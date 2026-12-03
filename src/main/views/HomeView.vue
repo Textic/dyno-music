@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { LogIn } from "lucide-vue-next";
-import { computed, onMounted, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import MediaShelf from "@/main/components/MediaShelf.vue";
 import { useInfiniteScroll } from "@/main/composables/useInfiniteScroll";
 import { browse, browseMore, HOME } from "@/main/services/music";
@@ -15,6 +15,7 @@ const shelves = ref<Shelf[]>([]);
 const continuation = ref<string | undefined>();
 const loading = ref(true);
 const error = ref<string | null>(null);
+let loadSeq = 0;
 
 const greeting = computed(() => {
   const hour = new Date().getHours();
@@ -25,31 +26,43 @@ const greeting = computed(() => {
 });
 
 async function load(): Promise<void> {
+  const seq = ++loadSeq;
+  shelves.value = [];
+  continuation.value = undefined;
   loading.value = true;
   error.value = null;
   try {
     const apply = (page: BrowsePage) => {
+      if (seq !== loadSeq) return;
       shelves.value = page.shelves;
       continuation.value = page.continuation;
     };
     apply(await browse(HOME, undefined, { onUpdate: apply }));
   } catch (err) {
-    error.value = String(err);
+    if (seq === loadSeq) error.value = String(err);
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
 const { sentinel, loadingMore } = useInfiniteScroll(
   async () => {
+    const seq = loadSeq;
     const more = await browseMore(continuation.value!);
+    if (seq !== loadSeq) return;
     shelves.value.push(...more.shelves);
     continuation.value = more.continuation;
   },
   () => Boolean(continuation.value),
 );
 
-onMounted(load);
+watch(
+  () => player.session?.loggedIn,
+  (loggedIn) => {
+    if (loggedIn !== undefined) void load();
+  },
+  { immediate: true },
+);
 </script>
 
 <template>

@@ -1,10 +1,8 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::oneshot;
 
 // Mirrors src/shared/types.ts.
 
@@ -78,41 +76,14 @@ pub struct SessionInfo {
     pub url: String,
 }
 
-type ApiResult = Result<Value, String>;
-
-/// Shared state: everything between the UI and the hidden player passes through here.
+/// Shared state synchronized across UI windows, native playback, tray, and external integrations.
 #[derive(Default)]
 pub struct Hub {
     pub player: Mutex<PlayerState>,
-    /// YouTube Music's queue as the bridge last reported it (`QueueEntry[]` in model.ts).
+    /// YouTube Music queue entries mirroring `QueueEntry[]` in `shared/types.ts`.
     pub queue: Mutex<Value>,
-    /// `None` until the bridge reports that music.youtube.com finished loading.
+    /// Current session info emitted to UI windows once backend auth state is initialized.
     pub session: Mutex<Option<SessionInfo>>,
-    /// Set while the player window is showing Google's sign-in (see auth.rs).
+    /// Set while the temporary sign-in WebView window is active (see auth.rs).
     pub signing_in: AtomicBool,
-    next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<ApiResult>>>,
-}
-
-impl Hub {
-    pub fn is_ready(&self) -> bool {
-        self.session.lock().unwrap().is_some()
-    }
-
-    pub fn register_request(&self) -> (u64, oneshot::Receiver<ApiResult>) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        (id, rx)
-    }
-
-    pub fn resolve_request(&self, id: u64, result: ApiResult) {
-        if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
-            let _ = tx.send(result);
-        }
-    }
-
-    pub fn cancel_request(&self, id: u64) {
-        self.pending.lock().unwrap().remove(&id);
-    }
 }

@@ -56,7 +56,7 @@ fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .skip_taskbar(true)
         .visible(false);
     #[cfg(windows)]
-    let builder = builder.additional_browser_args(crate::player::WEBVIEW2_ARGS);
+    let builder = builder.additional_browser_args(crate::auth::WEBVIEW2_ARGS);
     let builder = match bottom_right(app) {
         Some(position) => builder.position(position.x, position.y),
         None => builder.center(),

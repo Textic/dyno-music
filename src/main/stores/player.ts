@@ -62,10 +62,14 @@ export const usePlayerStore = defineStore("player", () => {
   const artistNames = computed(() => track.value?.artists.map((a) => a.name).join(", ") ?? "");
   const signedIn = computed(() => session.value?.loggedIn === true);
 
-  // Cached pages belong to the account that loaded them.
-  watch(session, (next, previous) => {
-    if (previous && next && previous.loggedIn !== next.loggedIn) clearCache();
-  });
+  // Cached pages belong to the account that loaded them; flush synchronously before views reload.
+  watch(
+    session,
+    (next, previous) => {
+      if (previous && next && previous.loggedIn !== next.loggedIn) clearCache();
+    },
+    { flush: "sync" },
+  );
 
   /** While set, an empty state from the page doesn't replace the remembered song yet. */
   let placeholderUntil = 0;
