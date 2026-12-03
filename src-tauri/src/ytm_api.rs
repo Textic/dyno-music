@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +36,7 @@ struct WebConfig {
 pub struct YtmApi {
     config_path: Option<PathBuf>,
     config: tokio::sync::Mutex<WebConfig>,
+    config_dirty: AtomicBool,
     session: Mutex<Option<StoredSession>>,
 }
 
@@ -71,6 +73,7 @@ pub fn init(app: &AppHandle, initial_session: Option<StoredSession>) {
     let _ = INSTANCE.set(YtmApi {
         config_path,
         config: tokio::sync::Mutex::new(loaded),
+        config_dirty: AtomicBool::new(false),
         session: Mutex::new(initial_session),
     });
 }
@@ -82,6 +85,15 @@ fn api() -> Result<&'static YtmApi, String> {
 pub fn set_session(_app: &AppHandle, session: Option<StoredSession>) {
     if let Ok(inst) = api() {
         *inst.session.lock().unwrap() = session;
+        // Force fetching a fresh account-bound visitorData on the next InnerTube request.
+        inst.config_dirty.store(true, Ordering::Release);
+        if let Ok(mut cfg) = inst.config.try_lock() {
+            cfg.visitor_data.clear();
+            cfg.fetched_at = 0;
+        }
+        if let Some(path) = &inst.config_path {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -106,11 +118,17 @@ fn extract_ytcfg_str(html: &str, key: &str) -> Option<String> {
 impl YtmApi {
     async fn ensure_config(&self) -> WebConfig {
         let mut cfg = self.config.lock().await;
-        let fresh = !cfg.client_version.is_empty()
+        let dirty = self.config_dirty.swap(false, Ordering::AcqRel);
+        let fresh = !dirty
+            && !cfg.client_version.is_empty()
             && !cfg.visitor_data.is_empty()
             && now_secs().saturating_sub(cfg.fetched_at) < CONFIG_TTL_SECS;
         if fresh {
             return cfg.clone();
+        }
+        if dirty {
+            cfg.visitor_data.clear();
+            cfg.fetched_at = 0;
         }
 
         let cookie_header = self
