@@ -44,7 +44,7 @@ fn create(app: &AppHandle) -> Result<MediaControls, String> {
             .ok_or("main window missing")?
             .hwnd()
             .map_err(|e| e.to_string())?
-            .0 as *mut std::ffi::c_void,
+            .0,
     );
     #[cfg(not(windows))]
     let hwnd = {

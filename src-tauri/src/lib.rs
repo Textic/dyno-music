@@ -1,16 +1,23 @@
 mod api;
+mod audio_buffer;
+mod audio_engine;
 mod auth;
 mod bridge;
 mod commands;
 mod cover;
 mod discord;
+mod hls;
+mod js_solver;
 mod media;
 mod mini;
-mod player;
+mod native_player;
+mod opus_decoder;
 mod settings;
 mod shortcuts;
 mod state;
+mod stream_resolver;
 mod tray;
+mod ytm_api;
 
 use std::sync::Mutex;
 
@@ -26,11 +33,10 @@ pub fn run() {
     tauri::Builder::default()
         // Must come first: a second launch hands over to the running app, which shows its window.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::show_main_window(app)))
-        // Remembers where and how big the main window was. Not the hidden player window or the mini
-        // player, and not visibility, or the player would reappear on launch.
+        // Remembers where and how big the main window was.
         .plugin(
             tauri_plugin_window_state::Builder::default()
-                .with_denylist(&[player::PLAYER_LABEL, mini::MINI_LABEL])
+                .with_denylist(&[mini::MINI_LABEL, "auth"])
                 .with_state_flags(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED)
                 .build(),
         )
@@ -57,11 +63,6 @@ pub fn run() {
             commands::ui_log,
             commands::run_shortcut,
             commands::api_status,
-            bridge::bridge_ready,
-            bridge::bridge_state,
-            bridge::bridge_queue,
-            bridge::bridge_response,
-            bridge::bridge_log,
         ])
         .setup(|app| {
             let handle = app.handle();
@@ -82,7 +83,19 @@ pub fn run() {
             }
             app.manage(settings::SettingsStore(Mutex::new(settings)));
 
-            player::create(handle)?;
+            // Initialize direct Rust InnerTube client and native playback engine (no hidden WebView).
+            let stored_session = auth::load_session(handle);
+            let signed_in = stored_session.is_some();
+            ytm_api::init(handle, stored_session);
+            let session_info = state::SessionInfo {
+                logged_in: signed_in,
+                url: auth::YTM_URL.to_string(),
+            };
+            *handle.state::<state::Hub>().session.lock().unwrap() = Some(session_info.clone());
+            bridge::emit_ui(handle, "player://session", &session_info);
+
+            native_player::init(handle);
+
             if let Err(err) = tray::create(handle) {
                 eprintln!("[tray] could not create the tray icon: {err}");
             }
@@ -90,10 +103,10 @@ pub fn run() {
             media::set_enabled(handle, media_controls);
 
             // Launched at login: stay in the tray until the user opens the window.
-            if std::env::args().any(|arg| arg == HIDDEN_ARG) {
-                if let Some(window) = app.get_webview_window(tray::MAIN_WINDOW) {
-                    let _ = window.hide();
-                }
+            if std::env::args().any(|arg| arg == HIDDEN_ARG)
+                && let Some(window) = app.get_webview_window(tray::MAIN_WINDOW)
+            {
+                let _ = window.hide();
             }
             Ok(())
         })
@@ -101,18 +114,12 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 match window.label() {
-                    // The player must outlive its window being closed: just hide it.
-                    player::PLAYER_LABEL => {
-                        api.prevent_close();
-                        let _ = window.hide();
-                    }
                     // Alt+F4 on the mini player: back to the main window.
                     mini::MINI_LABEL => {
                         api.prevent_close();
                         mini::close(app);
                     }
-                    // Keep playing from the tray, or quit (the hidden player would otherwise
-                    // keep the app running with no window).
+                    // Keep playing from the tray, or quit.
                     tray::MAIN_WINDOW => {
                         let to_tray =
                             settings::current(app).close_to_tray && app.try_state::<tray::Tray>().is_some();

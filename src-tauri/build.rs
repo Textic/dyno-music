@@ -22,12 +22,6 @@ fn main() {
             "sign_out",
             "run_shortcut",
             "api_status",
-            // Bridge (music.youtube.com inside the hidden player window)
-            "bridge_ready",
-            "bridge_state",
-            "bridge_queue",
-            "bridge_response",
-            "bridge_log",
         ]),
     ))
     .expect("failed to run tauri-build");
