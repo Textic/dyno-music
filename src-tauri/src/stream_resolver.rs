@@ -215,6 +215,10 @@ fn extract_plain_progressive(
 
 async fn resolve_visionos_hls(video_id: &str, visitor_data: &str) -> anyhow::Result<ResolvedStream> {
     let resp = fetch_apple_player(video_id, visitor_data, &VISIONOS).await?;
+    resolve_visionos_hls_from_resp(&resp).await
+}
+
+async fn resolve_visionos_hls_from_resp(resp: &Value) -> anyhow::Result<ResolvedStream> {
     let master_url = resp["streamingData"]["hlsManifestUrl"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("no HLS manifest in visionOS response"))?;
@@ -259,7 +263,7 @@ async fn resolve_visionos_hls(video_id: &str, visitor_data: &str) -> anyhow::Res
             user_agent: VISIONOS_UA.to_string(),
         },
         duration_ms,
-        loudness_db: loudness_from(&resp, aac.unwrap_or(&Value::Null)),
+        loudness_db: loudness_from(resp, aac.unwrap_or(&Value::Null)),
     })
 }
 
@@ -436,12 +440,20 @@ pub async fn resolve_audio(
             if let Ok(stream) = extract_plain_progressive(&resp, quality, VISIONOS_UA, None) {
                 return Ok(stream);
             }
-            if let Ok(hls) = resolve_visionos_hls(video_id, &visitor_data).await {
+            if let Ok(hls) = resolve_visionos_hls_from_resp(&resp).await {
                 return Ok(hls);
             }
         }
         Err(vision_err) => {
-            eprintln!("[stream] visionOS failed for {video_id}: {vision_err:#}");
+            let msg = format!("{vision_err:#}");
+            eprintln!("[stream] visionOS failed for {video_id}: {msg}");
+            // Account-gated tracks skip anonymous iOS kids fallback and go directly to web_music.
+            if signed_in
+                && (msg.contains("LOGIN_REQUIRED") || msg.contains("UNPLAYABLE"))
+                && let Ok(stream) = resolve_web_music(video_id, &visitor_data, quality, solver).await
+            {
+                return Ok(stream);
+            }
             if let Ok(kids) = fetch_apple_player(video_id, &visitor_data, &IOS_PRODUCER).await
                 && let Ok(stream) = extract_plain_progressive(&kids, quality, IOS_PRODUCER_UA, None)
             {

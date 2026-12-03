@@ -50,6 +50,20 @@ export interface SessionInfo {
   url: string;
 }
 
+export interface SeedLink {
+  name: string;
+  browseId?: string;
+}
+
+export interface SeedTrack {
+  title: string;
+  subtitle?: string;
+  artists?: SeedLink[];
+  album?: SeedLink;
+  thumbnail?: string;
+  duration?: string;
+}
+
 export type PlayerCommand =
   | { type: "play" }
   | { type: "pause" }
@@ -60,7 +74,7 @@ export type PlayerCommand =
   | { type: "volume"; value: number }
   | { type: "mute"; muted: boolean }
   /** Plays a track, a track within a list, or a whole list (album, playlist, mix). */
-  | { type: "watch"; videoId?: string | null; playlistId?: string | null; params?: string | null }
+  | { type: "watch"; videoId?: string | null; playlistId?: string | null; params?: string | null; seed?: SeedTrack | null }
   /** Cycles none → all → one, like YouTube Music's own button. */
   | { type: "repeat" }
   | { type: "shuffle" }

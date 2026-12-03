@@ -3,7 +3,7 @@ import { Play } from "lucide-vue-next";
 import { computed } from "vue";
 import ArtistLinks from "@/main/components/ArtistLinks.vue";
 import CoverImage from "@/main/components/CoverImage.vue";
-import { useOpenItem } from "@/main/composables/useMedia";
+import { browseRoute, useOpenItem } from "@/main/composables/useMedia";
 import { usePlayerStore } from "@/main/stores/player";
 import { useUiStore } from "@/main/stores/ui";
 import type { MediaItem } from "@/shared/innertube/model";
@@ -39,7 +39,16 @@ const isCurrent = computed(() => Boolean(props.item.videoId) && player.track?.vi
       </span>
     </button>
     <div class="min-w-0 px-0.5" :class="round && 'text-center'">
-      <p class="truncate text-sm font-semibold" :class="isCurrent && 'text-accent-soft'" :title="item.title">
+      <RouterLink
+        v-if="!item.videoId && item.browseId"
+        :to="browseRoute(item.browseId)"
+        class="block truncate text-sm font-semibold hover:underline"
+        :class="isCurrent && 'text-accent-soft'"
+        :title="item.title"
+      >
+        {{ item.title }}
+      </RouterLink>
+      <p v-else class="truncate text-sm font-semibold" :class="isCurrent && 'text-accent-soft'" :title="item.title">
         {{ item.title }}
       </p>
       <p class="line-clamp-2 text-xs text-ink-faint" :title="item.subtitle">

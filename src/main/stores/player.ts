@@ -138,7 +138,21 @@ export const usePlayerStore = defineStore("player", () => {
    * through the rest of that list.
    */
   function play(item: MediaItem, context?: string): Promise<void> {
-    if (item.videoId) return command({ type: "watch", videoId: item.videoId, playlistId: context ?? item.playlistId });
+    if (item.videoId) {
+      return command({
+        type: "watch",
+        videoId: item.videoId,
+        playlistId: context ?? item.playlistId,
+        seed: {
+          title: item.title,
+          subtitle: item.subtitle,
+          artists: item.artists,
+          album: item.album,
+          thumbnail: item.thumbnail,
+          duration: item.duration,
+        },
+      });
+    }
     if (item.playlistId) return command({ type: "watch", playlistId: item.playlistId });
     return Promise.resolve();
   }

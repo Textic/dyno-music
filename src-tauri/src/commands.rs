@@ -25,6 +25,30 @@ const ALLOWED_ENDPOINTS: &[&str] = &[
     "browse/edit_playlist",
 ];
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeedLink {
+    pub name: String,
+    #[serde(default)]
+    pub browse_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeedTrack {
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub artists: Vec<SeedLink>,
+    #[serde(default)]
+    pub album: Option<SeedLink>,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub duration: Option<String>,
+}
+
 /// Mirrors `PlayerCommand` in src/shared/types.ts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -41,6 +65,8 @@ pub enum PlayerCommand {
         video_id: Option<String>,
         playlist_id: Option<String>,
         params: Option<String>,
+        #[serde(default)]
+        seed: Option<SeedTrack>,
     },
     Repeat,
     Shuffle,
