@@ -19,7 +19,7 @@ use crate::hls;
 use crate::stream_resolver::StreamMedia;
 use crate::ytm_api::http_client;
 
-const FIRST_BLOCK_BYTES: u64 = 64 * 1024;
+const FIRST_BLOCK_BYTES: u64 = 32 * 1024;
 const BLOCK_BYTES: u64 = 256 * 1024;
 const WORKER_COUNT: usize = 4;
 const BLOCK_RETRIES: u32 = 5;

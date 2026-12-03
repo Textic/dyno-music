@@ -4,10 +4,11 @@
 //! `PlayerState`, `QueueEntry[]`, `player://state`, `player://queue`, OS media controls, Discord
 //! Rich Presence, and Developer WebSocket API contracts intact.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,18 +17,20 @@ use tauri::{AppHandle, Manager};
 use crate::audio_buffer::{BufferedMedia, RefreshFn};
 use crate::audio_engine::{AudioCmd, AudioEvent, AudioHandle};
 use crate::bridge::emit_ui;
-use crate::commands::PlayerCommand;
+use crate::commands::{PlayerCommand, SeedTrack};
 use crate::js_solver::JsSolver;
 use crate::opus_decoder::open_decoder;
-use crate::settings;
+use crate::settings::{self, AudioQuality};
 use crate::state::{Artist, Hub, LikeStatus, PlayerState, PlayerStatus, RepeatMode, Track};
-use crate::stream_resolver::{resolve_audio, StreamMedia};
+use crate::stream_resolver::{resolve_audio, ResolvedStream, StreamMedia};
 use crate::ytm_api::{self, http_client};
 use crate::{discord, media, tray};
 
 const PLAYBACK_FILE: &str = "playback.json";
 const PREV_RESTART_THRESHOLD_SEC: f64 = 3.0;
 const ANDROID_VR_VERSION: &str = "1.73.21";
+const STREAM_CACHE_TTL: Duration = Duration::from_secs(20 * 60);
+const MAX_STREAM_CACHE: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -112,6 +115,47 @@ impl QueueTrack {
             selected,
         }
     }
+
+    fn from_seed(video_id: String, seed: SeedTrack) -> Self {
+        let artists_text = if !seed.artists.is_empty() {
+            seed.artists
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            seed.subtitle.clone().unwrap_or_default()
+        };
+        let artist_links = seed
+            .artists
+            .into_iter()
+            .map(|a| MediaLink {
+                name: a.name,
+                browse_id: a.browse_id,
+            })
+            .collect();
+        let album = seed.album.map(|a| MediaLink {
+            name: a.name,
+            browse_id: a.browse_id,
+        });
+        let duration_sec = seed.duration.as_deref().map(parse_duration_text).unwrap_or(0.0);
+        Self {
+            video_id,
+            title: seed.title,
+            artists_text,
+            artist_links,
+            album,
+            thumbnail: seed.thumbnail.unwrap_or_default(),
+            duration_text: seed.duration,
+            duration_sec,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedStream {
+    stream: ResolvedStream,
+    cached_at: Instant,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +196,16 @@ pub struct NativePlayer {
     solver: Arc<JsSolver>,
     persist_path: Option<PathBuf>,
     state: Mutex<CoordinatorState>,
+    stream_cache: Mutex<HashMap<(String, u8, bool), CachedStream>>,
+}
+
+fn quality_key(quality: AudioQuality) -> u8 {
+    match quality {
+        AudioQuality::Auto => 0,
+        AudioQuality::Low => 1,
+        AudioQuality::Normal => 2,
+        AudioQuality::High => 3,
+    }
 }
 
 pub fn init(app: &AppHandle) -> Arc<NativePlayer> {
@@ -192,10 +246,18 @@ pub fn init(app: &AppHandle) -> Arc<NativePlayer> {
             override_duration_sec: None,
             last_track_video_id: None,
         }),
+        stream_cache: Mutex::new(HashMap::new()),
     });
 
     // Seed Hub::player with persisted volume/mute immediately.
     controller.publish_state(true);
+
+    // Pre-warm TLS connections, visitorData, and QuickJS ejs bytecode in background so first play is fast.
+    let warm_solver = Arc::clone(&controller.solver);
+    tauri::async_runtime::spawn(async move {
+        let _ = ytm_api::current_visitor_data().await;
+        let _ = warm_solver.player().await;
+    });
 
     // Handle audio engine completion / device error events.
     let evt_ctrl = Arc::clone(&controller);
@@ -417,8 +479,9 @@ impl NativePlayer {
                 video_id,
                 playlist_id,
                 params,
+                seed,
             } => {
-                self.watch(video_id, playlist_id, params).await;
+                self.watch(video_id, playlist_id, params, seed).await;
             }
             PlayerCommand::QueuePlay { index } => {
                 let len = self.state.lock().unwrap().queue.len();
@@ -484,21 +547,130 @@ impl NativePlayer {
         }
     }
 
-    async fn watch(self: &Arc<Self>, video_id: Option<String>, playlist_id: Option<String>, params: Option<String>) {
-        match fetch_next_queue(&self.app, video_id.as_deref(), playlist_id.as_deref(), params.as_deref()).await {
+    async fn watch(
+        self: &Arc<Self>,
+        video_id: Option<String>,
+        playlist_id: Option<String>,
+        params: Option<String>,
+        seed: Option<SeedTrack>,
+    ) {
+        if let Some(vid) = video_id {
+            let watch_gen = {
+                let mut st = self.state.lock().unwrap();
+                if let Some(prev) = st.active_media.take() {
+                    prev.cancel();
+                }
+                st.generation += 1;
+                let watch_gen = st.generation;
+                st.status = PlayerStatus::Buffering;
+                st.current_playlist_id = playlist_id.clone();
+                st.override_duration_sec = None;
+                st.shuffle = false;
+                if let Some(seed_track) = seed.map(|s| QueueTrack::from_seed(vid.clone(), s)) {
+                    st.queue = vec![seed_track];
+                    st.current_index = Some(0);
+                }
+                if st.last_track_video_id.as_deref() != Some(vid.as_str()) {
+                    st.like_status = LikeStatus::Indifferent;
+                    st.last_track_video_id = Some(vid.clone());
+                }
+                watch_gen
+            };
+
+            self.audio.send(AudioCmd::Stop);
+            self.publish_queue();
+            self.publish_state(true);
+
+            let shuffle_requested = params.is_some();
+            let app_ref = self.app.clone();
+            let vid_for_next = vid.clone();
+            let playlist_for_next = playlist_id.clone();
+            let params_for_next = params;
+            let this_for_next = Arc::clone(self);
+
+            let queue_fut = async move {
+                match fetch_next_queue(
+                    &app_ref,
+                    Some(&vid_for_next),
+                    playlist_for_next.as_deref(),
+                    params_for_next.as_deref(),
+                )
+                .await
+                {
+                    Ok((mut tracks, mut selected_idx, initial_like)) => {
+                        if tracks.is_empty() {
+                            return;
+                        }
+                        if let Some(found) = tracks.iter().position(|t| t.video_id == vid_for_next) {
+                            selected_idx = found;
+                        }
+                        let should_pre_resolve;
+                        {
+                            let mut st = this_for_next.state.lock().unwrap();
+                            if st.generation != watch_gen {
+                                return;
+                            }
+                            if shuffle_requested && tracks.len() > 2 {
+                                st.shuffle = true;
+                                let first = tracks.remove(selected_idx);
+                                pseudo_shuffle(&mut tracks);
+                                tracks.insert(0, first);
+                                selected_idx = 0;
+                            }
+                            st.queue = tracks;
+                            st.current_index = Some(selected_idx);
+                            if initial_like != LikeStatus::Indifferent {
+                                st.like_status = initial_like;
+                            }
+                            should_pre_resolve = st.status == PlayerStatus::Playing;
+                        }
+                        this_for_next.publish_queue();
+                        this_for_next.publish_state(true);
+                        if should_pre_resolve {
+                            this_for_next.pre_resolve_following(watch_gen);
+                        }
+                    }
+                    Err(err) => {
+                        emit_ui(
+                            &app_ref,
+                            "player://log",
+                            json!({ "level": "warn", "message": format!("Could not load queue: {err}") }),
+                        );
+                    }
+                }
+            };
+
+            let play_fut = self.load_and_play(watch_gen, vid);
+            tokio::join!(queue_fut, play_fut);
+            return;
+        }
+
+        // Playlist/album start without a known `videoId` (e.g. direct `OLAK5uy_` play).
+        let watch_gen = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(prev) = st.active_media.take() {
+                prev.cancel();
+            }
+            st.generation += 1;
+            st.status = PlayerStatus::Buffering;
+            st.override_duration_sec = None;
+            st.generation
+        };
+        self.audio.send(AudioCmd::Stop);
+        self.publish_state(true);
+
+        match fetch_next_queue(&self.app, None, playlist_id.as_deref(), params.as_deref()).await {
             Ok((mut tracks, mut selected_idx, initial_like)) => {
                 if tracks.is_empty() {
                     emit_ui(&self.app, "player://log", json!({ "level": "warn", "message": "Queue was empty" }));
                     return;
                 }
-                if let Some(ref vid) = video_id
-                    && let Some(found) = tracks.iter().position(|t| t.video_id == *vid)
-                {
-                    selected_idx = found;
-                }
                 let shuffle_requested = params.is_some();
                 {
                     let mut st = self.state.lock().unwrap();
+                    if st.generation != watch_gen {
+                        return;
+                    }
                     if shuffle_requested && tracks.len() > 2 {
                         st.shuffle = true;
                         let first = tracks.remove(selected_idx);
@@ -527,7 +699,7 @@ impl NativePlayer {
     async fn queue_add(self: &Arc<Self>, video_id: Option<String>, playlist_id: Option<String>, next: bool) {
         let has_current = self.state.lock().unwrap().current_index.is_some();
         if !has_current {
-            self.watch(video_id, playlist_id, None).await;
+            self.watch(video_id, playlist_id, None, None).await;
             return;
         }
         match fetch_next_queue(&self.app, video_id.as_deref(), playlist_id.as_deref(), None).await {
@@ -560,6 +732,76 @@ impl NativePlayer {
         }
     }
 
+    async fn resolve_cached(
+        &self,
+        video_id: &str,
+        quality: AudioQuality,
+        prefer_hls: bool,
+    ) -> anyhow::Result<ResolvedStream> {
+        let signed_in = ytm_api::current_session().is_some();
+        let key = (video_id.to_string(), quality_key(quality), signed_in);
+        if prefer_hls {
+            self.stream_cache.lock().unwrap().remove(&key);
+        } else {
+            let hit = self
+                .stream_cache
+                .lock()
+                .unwrap()
+                .get(&key)
+                .filter(|c| c.cached_at.elapsed() < STREAM_CACHE_TTL)
+                .map(|c| c.stream.clone());
+            if let Some(stream) = hit {
+                return Ok(stream);
+            }
+        }
+
+        let resolved = resolve_audio(video_id, quality, &self.solver, prefer_hls).await?;
+        if !prefer_hls {
+            let mut cache = self.stream_cache.lock().unwrap();
+            if cache.len() >= MAX_STREAM_CACHE {
+                cache.retain(|_, v| v.cached_at.elapsed() < STREAM_CACHE_TTL);
+                if cache.len() >= MAX_STREAM_CACHE
+                    && let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, v)| v.cached_at)
+                        .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+            cache.insert(
+                key,
+                CachedStream {
+                    stream: resolved.clone(),
+                    cached_at: Instant::now(),
+                },
+            );
+        }
+        Ok(resolved)
+    }
+
+    fn invalidate_stream_cache(&self, video_id: &str) {
+        self.stream_cache.lock().unwrap().retain(|(vid, _, _), _| vid != video_id);
+    }
+
+    fn pre_resolve_following(self: &Arc<Self>, generation: u64) {
+        let next_vid = {
+            let st = self.state.lock().unwrap();
+            if st.generation != generation {
+                return;
+            }
+            st.current_index
+                .and_then(|i| st.queue.get(i + 1))
+                .map(|t| t.video_id.clone())
+        };
+        let Some(vid) = next_vid else { return };
+        let quality = settings::current(&self.app).audio_quality;
+        let this = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let _ = this.resolve_cached(&vid, quality, false).await;
+        });
+    }
+
     async fn start_index(self: &Arc<Self>, idx: usize) {
         let (track_info, generation) = {
             let mut st = self.state.lock().unwrap();
@@ -583,7 +825,7 @@ impl NativePlayer {
         self.publish_queue();
         self.publish_state(true);
 
-        // Refresh like status in background if signed in (or use cached `/next` status).
+        // Refresh like status in background when advancing tracks in queue.
         let like_app = self.app.clone();
         let like_vid = track_info.video_id.clone();
         let like_self = Arc::clone(self);
@@ -598,19 +840,30 @@ impl NativePlayer {
             }
         });
 
+        self.load_and_play(generation, track_info.video_id).await;
+    }
+
+    async fn load_and_play(self: &Arc<Self>, generation: u64, video_id: String) {
         let quality = settings::current(&self.app).audio_quality;
-        let resolved = match resolve_audio(&track_info.video_id, quality, &self.solver, false).await {
+        let resolved = match self.resolve_cached(&video_id, quality, false).await {
             Ok(s) => s,
             Err(err) => {
-                let msg = format!("Could not play \"{}\": {err}", track_info.title);
+                let title = {
+                    let st = self.state.lock().unwrap();
+                    st.current_index
+                        .and_then(|i| st.queue.get(i))
+                        .map(|t| t.title.clone())
+                        .unwrap_or_else(|| video_id.clone())
+                };
+                let msg = format!("Could not play \"{title}\": {err}");
                 eprintln!("[player] {msg}");
                 emit_ui(&self.app, "player://log", json!({ "level": "error", "message": msg }));
                 let mut st = self.state.lock().unwrap();
                 if st.generation == generation {
                     st.status = PlayerStatus::Paused;
+                    drop(st);
+                    self.publish_state(true);
                 }
-                drop(st);
-                self.publish_state(true);
                 return;
             }
         };
@@ -623,13 +876,14 @@ impl NativePlayer {
         let duration_ms = resolved.duration_ms;
         let loudness_db = resolved.loudness_db;
 
-        let solver_ref = Arc::clone(&self.solver);
-        let vid_ref = track_info.video_id.clone();
+        let this_ref = Arc::clone(self);
+        let vid_ref = video_id.clone();
         let refresh: RefreshFn = Arc::new(move |prefer_hls| {
-            let s = Arc::clone(&solver_ref);
+            let p = Arc::clone(&this_ref);
             let v = vid_ref.clone();
             Box::pin(async move {
-                resolve_audio(&v, quality, &s, prefer_hls)
+                p.invalidate_stream_cache(&v);
+                p.resolve_cached(&v, quality, prefer_hls)
                     .await
                     .map(|r| r.media)
             })
@@ -644,7 +898,12 @@ impl NativePlayer {
                 return;
             }
             st.active_media = Some(Arc::clone(&buffer));
-            if duration_ms > 0 && st.queue.get(idx).is_some_and(|t| t.duration_sec <= 0.0) {
+            if duration_ms > 0
+                && st
+                    .current_index
+                    .and_then(|i| st.queue.get(i))
+                    .is_some_and(|t| t.duration_sec <= 0.0)
+            {
                 st.override_duration_sec = Some(duration_ms as f64 / 1000.0);
             }
         }
@@ -658,6 +917,7 @@ impl NativePlayer {
                 eprintln!("[player] {msg}");
                 emit_ui(&self.app, "player://log", json!({ "level": "error", "message": msg }));
                 buffer.cancel();
+                self.invalidate_stream_cache(&video_id);
                 let mut st = self.state.lock().unwrap();
                 if st.generation == generation {
                     st.status = PlayerStatus::Paused;
@@ -687,6 +947,7 @@ impl NativePlayer {
             loudness_db,
         });
         self.publish_state(true);
+        self.pre_resolve_following(generation);
     }
 
     fn on_audio_event(self: &Arc<Self>, evt: AudioEvent) {
@@ -997,6 +1258,15 @@ fn find_playlist_panel(val: &Value) -> Option<&Vec<Value>> {
     if let Some(contents) = val["playlistPanelRenderer"]["contents"].as_array() {
         return Some(contents);
     }
+    // ANDROID_VR `/next` returns tracks directly inside `singleColumnWatchNextResults.playlist.playlist.contents`.
+    if let Some(contents) = val["contents"].as_array()
+        && contents.iter().any(|item| {
+            item["playlistPanelVideoRenderer"].is_object()
+                || item["playlistPanelVideoWrapperRenderer"].is_object()
+        })
+    {
+        return Some(contents);
+    }
     match val {
         Value::Object(map) => map.values().find_map(find_playlist_panel),
         Value::Array(arr) => arr.iter().find_map(find_playlist_panel),
@@ -1150,5 +1420,46 @@ mod tests {
         assert_eq!(tracks[0].artist_links[0].browse_id.as_deref(), Some("UCartist1"));
         assert_eq!(tracks[0].album.as_ref().and_then(|a| a.browse_id.as_deref()), Some("MPREalbum1"));
         assert_eq!(tracks[0].duration_sec, 200.0);
+    }
+
+    #[test]
+    fn parses_android_vr_album_next_queue() {
+        let mock = json!({
+            "contents": {
+                "singleColumnWatchNextResults": {
+                    "playlist": {
+                        "playlist": {
+                            "contents": [
+                                {
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "vrTrack1",
+                                        "title": { "runs": [{ "text": "Album Opener" }] },
+                                        "shortBylineText": { "runs": [{ "text": "Composer" }] },
+                                        "lengthText": { "runs": [{ "text": "4:05" }] },
+                                        "selected": false
+                                    }
+                                },
+                                {
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "vrTrack2",
+                                        "title": { "runs": [{ "text": "Second Track" }] },
+                                        "shortBylineText": { "runs": [{ "text": "Composer" }] },
+                                        "lengthText": { "runs": [{ "text": "2:10" }] }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let (tracks, selected) = parse_queue_from_next(&mock);
+        assert_eq!(selected, 0);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].video_id, "vrTrack1");
+        assert_eq!(tracks[0].title, "Album Opener");
+        assert_eq!(tracks[0].duration_sec, 245.0);
+        assert_eq!(tracks[1].video_id, "vrTrack2");
     }
 }

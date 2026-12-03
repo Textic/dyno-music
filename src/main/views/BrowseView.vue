@@ -16,23 +16,48 @@ const player = usePlayerStore();
 
 const browseId = computed(() => String(route.params.id));
 const params = computed(() => (typeof route.query.params === "string" ? route.query.params : undefined));
+const autoplay = computed(() => route.query.autoplay === "1");
 
 const page = ref<BrowsePage | null>(null);
 const loading = ref(true);
 const error = ref<string | null>(null);
 const showFullDescription = ref(false);
+let didAutoplay = false;
 
 const header = computed(() => page.value?.header);
 /** Albums and playlists show their tracks as the main list; it is always the first shelf. */
 const isTrackPage = computed(() => header.value?.kind === "album" || header.value?.kind === "playlist");
 const trackShelf = computed(() => (isTrackPage.value ? page.value?.shelves[0] : undefined));
 const otherShelves = computed(() => (trackShelf.value ? page.value!.shelves.slice(1) : (page.value?.shelves ?? [])));
+const firstPlayableTrack = computed(() => trackShelf.value?.items.find((t) => Boolean(t.videoId)));
+const canPlay = computed(() => Boolean(header.value?.playlistId || firstPlayableTrack.value));
+
+function playFirst(shuffle = false): void {
+  const pl = header.value?.playlistId;
+  if (!shuffle && firstPlayableTrack.value) {
+    void player.play(firstPlayableTrack.value, pl);
+  } else if (pl) {
+    void player.playList(pl, { shuffle });
+  }
+}
+
+function maybeAutoplay(): void {
+  if (!autoplay.value || didAutoplay || !canPlay.value) return;
+  didAutoplay = true;
+  playFirst();
+}
 
 async function load(): Promise<void> {
   loading.value = true;
   error.value = null;
   try {
-    page.value = await browse(browseId.value, params.value, { onUpdate: (fresh) => (page.value = fresh) });
+    page.value = await browse(browseId.value, params.value, {
+      onUpdate: (fresh) => {
+        page.value = fresh;
+        maybeAutoplay();
+      },
+    });
+    maybeAutoplay();
   } catch (err) {
     error.value = String(err);
   } finally {
@@ -107,10 +132,22 @@ onMounted(load);
 
     <!-- Album or playlist: artwork beside the details. -->
     <header v-else-if="header" class="flex flex-col gap-6 sm:flex-row sm:items-end">
-      <div class="size-52 shrink-0 overflow-hidden rounded-3xl bg-white/5 shadow-2xl shadow-shade/60 xl:size-60">
-        <img v-if="header.thumbnail" :src="header.thumbnail" alt="" class="size-full object-cover" />
+      <button
+        type="button"
+        class="group relative size-52 shrink-0 overflow-hidden rounded-3xl bg-white/5 shadow-2xl shadow-shade/60 xl:size-60"
+        :class="canPlay ? 'cursor-pointer' : 'cursor-default'"
+        :aria-label="canPlay ? `Play ${header.title}` : header.title"
+        @click="canPlay && playFirst()"
+      >
+        <img v-if="header.thumbnail" :src="header.thumbnail" alt="" class="size-full object-cover transition duration-500 group-hover:scale-105" />
         <Music v-else class="m-auto size-full p-16 text-ink-faint" />
-      </div>
+        <span
+          v-if="canPlay"
+          class="absolute right-3 bottom-3 grid size-12 translate-y-2 place-items-center rounded-full bg-accent text-ink opacity-0 shadow-xl shadow-shade/50 transition group-hover:translate-y-0 group-hover:opacity-100 hover:scale-105"
+        >
+          <Play class="size-5 translate-x-px" fill="currentColor" />
+        </span>
+      </button>
       <div class="min-w-0 flex-1">
         <p class="text-xs font-semibold tracking-widest text-ink-faint uppercase">{{ header.subtitle }}</p>
         <h1 class="mt-2 text-4xl font-black tracking-tight xl:text-5xl">{{ header.title }}</h1>
@@ -127,16 +164,17 @@ onMounted(load);
         >
           {{ header.description }}
         </p>
-        <div v-if="header.playlistId" class="mt-5 flex gap-3">
+        <div v-if="canPlay" class="mt-5 flex gap-3">
           <button
             class="inline-flex items-center gap-2 rounded-full bg-accent px-5 py-2.5 text-sm font-semibold shadow-xl shadow-accent/30 transition hover:brightness-110"
-            @click="player.playList(header.playlistId)"
+            @click="playFirst()"
           >
             <Play class="size-4" fill="currentColor" /> Play
           </button>
           <button
+            v-if="header.playlistId"
             class="glass glass-hover inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold"
-            @click="player.playList(header.playlistId, { shuffle: true })"
+            @click="playFirst(true)"
           >
             <Shuffle class="size-4" /> Shuffle
           </button>

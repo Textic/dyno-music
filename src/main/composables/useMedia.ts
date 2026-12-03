@@ -4,14 +4,26 @@ import type { Link, MediaItem, QueueEntry } from "@/shared/innertube/model";
 import { upsize } from "@/shared/innertube/parsers";
 import type { Track } from "@/shared/types";
 
-/** What happens when an item is clicked: tracks play, everything else opens its page. */
+/** What happens when an item cover is clicked: tracks play; albums open and start playing track 1. */
 export function useOpenItem() {
   const router = useRouter();
   const player = usePlayerStore();
 
   return function open(item: MediaItem, context?: string): void {
-    if (item.videoId) void player.play(item, context);
-    else if (item.browseId) void router.push({ name: "browse", params: { id: item.browseId } });
+    if (item.videoId) {
+      void player.play(item, context);
+      return;
+    }
+    if (item.kind === "album" && item.browseId) {
+      if (item.playlistId) {
+        void player.play(item);
+        void router.push({ name: "browse", params: { id: item.browseId } });
+      } else {
+        void router.push({ name: "browse", params: { id: item.browseId }, query: { autoplay: "1" } });
+      }
+      return;
+    }
+    if (item.browseId) void router.push({ name: "browse", params: { id: item.browseId } });
     else if (item.playlistId) void player.play(item);
   };
 }
