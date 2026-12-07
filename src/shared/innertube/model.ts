@@ -31,6 +31,8 @@ export interface MediaItem {
   artists: Link[];
   album?: Link;
   duration?: string;
+  /** Play or view count text reported by YouTube Music (e.g. "55M plays", "1.2B plays"). */
+  plays?: string;
   /** Identifies the entry inside a playlist (needed to remove it). */
   setVideoId?: string;
   explicit?: boolean;
@@ -49,6 +51,8 @@ export interface PageHeader {
   title: string;
   subtitle: string;
   secondSubtitle?: string;
+  /** Estimated total plays across album tracks when YouTube Music provides per-track play counts. */
+  plays?: string;
   description?: string;
   thumbnail?: string;
   artists: Link[];

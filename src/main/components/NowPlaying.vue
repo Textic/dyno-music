@@ -47,7 +47,6 @@ function togglePanel(which: Panel): void {
 }
 
 const currentIndex = computed(() => player.queue.findIndex((e) => e.selected));
-const upNext = computed(() => player.queue.slice(Math.max(currentIndex.value, 0)));
 const currentArtists = computed(() => (player.track && !player.state.isAd ? trackArtistLinks(player.track, player.queue) : []));
 const currentItem = computed(() =>
   player.track && !player.state.isAd ? currentTrackToMediaItem(player.track, player.queue) : null,
@@ -55,6 +54,16 @@ const currentItem = computed(() =>
 
 function close(): void {
   ui.nowPlayingOpen = false;
+}
+
+/** Keeps the current track near the top while leaving previously played songs accessible above. */
+async function scrollToCurrent(behavior: ScrollBehavior = "auto"): Promise<void> {
+  await nextTick();
+  const container = list.value;
+  const active = container?.querySelector<HTMLElement>("[data-current='true']");
+  if (!container || !active) return;
+  const activeOffset = active.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+  container.scrollTo({ top: Math.max(0, activeOffset - 72), behavior });
 }
 
 // Nothing left to show.
@@ -67,13 +76,20 @@ watch(
 
 watch(
   () => ui.nowPlayingOpen,
-  async (open) => {
-    if (open) {
-      await nextTick();
-      list.value?.scrollTo({ top: 0 });
-    }
+  (open) => {
+    if (open && panel.value === "queue") void scrollToCurrent("auto");
   },
 );
+
+watch(panel, (next) => {
+  if (next === "queue" && ui.nowPlayingOpen) void scrollToCurrent("auto");
+});
+
+watch(currentIndex, (next, prev) => {
+  if (ui.nowPlayingOpen && panel.value === "queue" && next >= 0 && prev !== undefined && next !== prev) {
+    void scrollToCurrent("smooth");
+  }
+});
 
 const panelButton =
   "grid size-10 place-items-center rounded-full bg-black/30 text-ink-soft transition hover:bg-black/50 hover:text-ink";
@@ -214,46 +230,66 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
           class="flex h-full w-80 flex-col transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] xl:w-96"
           :class="showPanel ? 'translate-x-0' : 'translate-x-10'"
         >
-          <h2 class="px-6 pt-6 pb-3 text-sm font-bold tracking-widest text-ink-faint uppercase">
-            {{ panel === "lyrics" ? "Lyrics" : "Up next" }}
-          </h2>
+          <header class="flex items-baseline justify-between gap-2 px-6 pt-6 pb-3">
+            <h2 class="text-sm font-bold tracking-widest text-ink-faint uppercase">
+              {{ panel === "lyrics" ? "Lyrics" : "Up next" }}
+            </h2>
+            <span v-if="panel === 'queue' && player.queue.length" class="text-xs text-ink-faint tabular-nums">
+              {{ player.queue.length }} tracks
+            </span>
+          </header>
           <!-- Only looked up while shown, so nothing goes to LRCLIB unless lyrics are open. -->
           <LyricsPanel v-if="panel === 'lyrics'" />
-          <EmptyState v-else-if="!upNext.length" size="sm" mood="listening" title="Nothing queued" />
-          <!-- Re-created on every opening so the songs cascade in again. -->
-          <ol v-if="panel === 'queue'" ref="list" class="flex-1 overflow-y-auto px-3 pb-6">
-            <li
-              v-for="(entry, i) in upNext"
-              :key="`${entry.index}-${entry.videoId}`"
-              class="queue-item group flex items-center gap-3 rounded-xl px-3 py-2 transition hover:bg-white/[0.07]"
-              :class="entry.selected && 'bg-white/10'"
-              :style="{ animationDelay: `${Math.min(i, 12) * 35}ms` }"
-              @dblclick="player.queuePlay(entry.index)"
-              @contextmenu="ui.openMenu($event, queueEntryToMediaItem(entry), { queueIndex: entry.index })"
-            >
-              <button
-                class="relative size-11 shrink-0 overflow-hidden rounded-lg bg-white/5"
-                :aria-label="`Play ${entry.title}`"
-                @click="player.queuePlay(entry.index)"
+          <EmptyState v-else-if="!player.queue.length" size="sm" mood="listening" title="Nothing queued" />
+          <!-- Full queue kept intact so previously played tracks remain scrollable & clickable above. -->
+          <ol v-else-if="panel === 'queue'" ref="list" class="flex-1 overflow-y-auto px-3 pb-6">
+            <template v-for="(entry, i) in player.queue" :key="`${entry.index}-${entry.videoId}`">
+              <li
+                v-if="i === 0 && currentIndex > 0"
+                role="presentation"
+                class="px-3 pt-1 pb-1.5 text-[11px] font-semibold tracking-wider text-ink-faint/80 uppercase"
               >
-                <CoverImage :src="entry.thumbnail" lazy />
-              </button>
-              <div class="min-w-0 flex-1">
-                <p class="truncate text-sm font-medium" :class="entry.selected && 'text-accent-soft'">{{ entry.title }}</p>
-                <p class="truncate text-xs text-ink-faint">
-                  <ArtistLinks v-if="entry.artistLinks?.length" :artists="entry.artistLinks" />
-                  <template v-else>{{ entry.artists }}</template>
-                </p>
-              </div>
-              <span class="text-[11px] text-ink-faint tabular-nums group-hover:hidden">{{ entry.duration }}</span>
-              <button
-                class="hidden size-7 place-items-center rounded-full text-ink-faint hover:bg-white/10 hover:text-ink group-hover:grid"
-                aria-label="More options"
-                @click.stop="ui.openMenu($event, queueEntryToMediaItem(entry), { queueIndex: entry.index })"
+                Previously played
+              </li>
+              <li
+                v-if="i === currentIndex && currentIndex > 0"
+                role="presentation"
+                class="mt-2 border-t border-white/10 px-3 pt-3 pb-1.5 text-[11px] font-semibold tracking-wider text-ink-faint/80 uppercase"
               >
-                <Ellipsis class="size-3.5" />
-              </button>
-            </li>
+                Now playing
+              </li>
+              <li
+                :data-current="entry.selected || undefined"
+                class="queue-item group flex items-center gap-3 rounded-xl px-3 py-2 transition hover:bg-white/[0.07]"
+                :class="[entry.selected && 'bg-white/10', currentIndex > 0 && i < currentIndex && 'opacity-60 hover:opacity-100']"
+                :style="{ animationDelay: `${Math.min(Math.abs(i - Math.max(currentIndex, 0)), 12) * 30}ms` }"
+                @dblclick="player.queuePlay(entry.index)"
+                @contextmenu="ui.openMenu($event, queueEntryToMediaItem(entry), { queueIndex: entry.index })"
+              >
+                <button
+                  class="relative size-11 shrink-0 overflow-hidden rounded-lg bg-white/5"
+                  :aria-label="`Play ${entry.title}`"
+                  @click="player.queuePlay(entry.index)"
+                >
+                  <CoverImage :src="entry.thumbnail" lazy />
+                </button>
+                <div class="min-w-0 flex-1">
+                  <p class="truncate text-sm font-medium" :class="entry.selected && 'text-accent-soft'">{{ entry.title }}</p>
+                  <p class="truncate text-xs text-ink-faint">
+                    <ArtistLinks v-if="entry.artistLinks?.length" :artists="entry.artistLinks" />
+                    <template v-else>{{ entry.artists }}</template>
+                  </p>
+                </div>
+                <span class="text-[11px] text-ink-faint tabular-nums group-hover:hidden">{{ entry.duration }}</span>
+                <button
+                  class="hidden size-7 place-items-center rounded-full text-ink-faint hover:bg-white/10 hover:text-ink group-hover:grid"
+                  aria-label="More options"
+                  @click.stop="ui.openMenu($event, queueEntryToMediaItem(entry), { queueIndex: entry.index })"
+                >
+                  <Ellipsis class="size-3.5" />
+                </button>
+              </li>
+            </template>
           </ol>
         </div>
       </aside>
