@@ -148,6 +148,7 @@ export const usePlayerStore = defineStore("player", () => {
           subtitle: item.subtitle,
           artists: item.artists,
           album: item.album,
+          year: item.year,
           thumbnail: item.thumbnail,
           duration: item.duration,
         },

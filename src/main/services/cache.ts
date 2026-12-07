@@ -8,8 +8,8 @@
 
 const FRESH_FOR_MS = 5 * 60_000;
 const MAX_ENTRIES = 60;
-const STORAGE_PREFIX = "dyno.cache.v2:";
-const LEGACY_PREFIX = "dyno.cache.v1:";
+const STORAGE_PREFIX = "dyno.cache.v3:";
+const LEGACY_PREFIXES = ["dyno.cache.v1:", "dyno.cache.v2:"];
 
 interface Entry {
   value: unknown;
@@ -116,7 +116,7 @@ export function clearCache(): void {
   memory.clear();
   try {
     for (const key of Object.keys(localStorage)) {
-      if (key.startsWith(STORAGE_PREFIX) || key.startsWith(LEGACY_PREFIX)) localStorage.removeItem(key);
+      if (key.startsWith(STORAGE_PREFIX) || LEGACY_PREFIXES.some((p) => key.startsWith(p))) localStorage.removeItem(key);
     }
   } catch {
     // Nothing to do.

@@ -6,7 +6,7 @@ import TrackList from "@/main/components/TrackList.vue";
 import { browseRoute } from "@/main/composables/useMedia";
 import type { Shelf } from "@/shared/innertube/model";
 
-defineProps<{ shelf: Shelf; context?: string }>();
+defineProps<{ shelf: Shelf; context?: string; showYear?: boolean }>();
 
 const row = ref<HTMLElement | null>(null);
 
@@ -45,7 +45,7 @@ function scroll(direction: 1 | -1): void {
       </template>
     </div>
 
-    <TrackList v-if="shelf.style === 'list'" :items="shelf.items" :context="context" />
+    <TrackList v-if="shelf.style === 'list'" :items="shelf.items" :context="context" :show-year="showYear" />
 
     <div
       v-else-if="shelf.style === 'carousel'"

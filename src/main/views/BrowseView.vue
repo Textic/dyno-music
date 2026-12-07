@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { Music, Play, Radio, Shuffle } from "lucide-vue-next";
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useRoute } from "vue-router";
 import ArtistLinks from "@/main/components/ArtistLinks.vue";
 import MediaShelf from "@/main/components/MediaShelf.vue";
 import TrackList from "@/main/components/TrackList.vue";
 import { useInfiniteScroll } from "@/main/composables/useInfiniteScroll";
 import { browse, browseMore } from "@/main/services/music";
+import { enrichTrackYears } from "@/main/services/trackYear";
 import { usePlayerStore } from "@/main/stores/player";
 import type { BrowsePage } from "@/shared/innertube/model";
 import EmptyState from "@/main/components/brand/EmptyState.vue";
@@ -31,6 +32,29 @@ const trackShelf = computed(() => (isTrackPage.value ? page.value?.shelves[0] : 
 const otherShelves = computed(() => (trackShelf.value ? page.value!.shelves.slice(1) : (page.value?.shelves ?? [])));
 const firstPlayableTrack = computed(() => trackShelf.value?.items.find((t) => Boolean(t.videoId)));
 const canPlay = computed(() => Boolean(header.value?.playlistId || firstPlayableTrack.value));
+/** Show per-track release years on Artist pages and Artist "See all" song lists (albums already show one year in the header). */
+const showTrackYears = computed(
+  () =>
+    header.value?.kind === "artist" ||
+    (header.value?.kind === "playlist" && Boolean(trackShelf.value?.items.some((i) => Boolean(i.plays && i.album?.browseId)))),
+);
+
+let enrichGeneration = 0;
+function hydrateTrackYears(target: BrowsePage | null): void {
+  if (!target) return;
+  const isArtistSongs =
+    target.header?.kind === "artist" ||
+    (target.header?.kind === "playlist" &&
+      Boolean(target.shelves[0]?.items.some((i) => Boolean(i.plays && i.album?.browseId))));
+  if (!isArtistSongs) return;
+  const listItems = target.shelves.filter((s) => s.style === "list").flatMap((s) => s.items);
+  if (!listItems.length) return;
+  const gen = ++enrichGeneration;
+  void enrichTrackYears(listItems, {
+    limit: 15,
+    isCancelled: () => gen !== enrichGeneration,
+  });
+}
 
 function playFirst(shuffle = false): void {
   const pl = header.value?.playlistId;
@@ -55,9 +79,11 @@ async function load(): Promise<void> {
       onUpdate: (fresh) => {
         page.value = fresh;
         maybeAutoplay();
+        hydrateTrackYears(page.value);
       },
     });
     maybeAutoplay();
+    hydrateTrackYears(page.value);
   } catch (err) {
     error.value = String(err);
   } finally {
@@ -72,11 +98,15 @@ const { sentinel, loadingMore } = useInfiniteScroll(
     if (trackShelf.value) trackShelf.value.items.push(...more.items);
     current.shelves.push(...more.shelves);
     current.continuation = more.continuation;
+    hydrateTrackYears(page.value);
   },
   () => Boolean(page.value?.continuation),
 );
 
 onMounted(load);
+onBeforeUnmount(() => {
+  enrichGeneration++;
+});
 </script>
 
 <template>
@@ -200,10 +230,11 @@ onMounted(load);
       :playlist-browse-id="header?.kind === 'playlist' ? browseId : undefined"
       :show-index="header?.kind === 'album'"
       :show-album="header?.kind !== 'album'"
+      :show-year="showTrackYears"
       @removed="(i) => trackShelf?.items.splice(i, 1)"
     />
 
-    <MediaShelf v-for="(shelf, i) in otherShelves" :key="i" :shelf="shelf" />
+    <MediaShelf v-for="(shelf, i) in otherShelves" :key="i" :shelf="shelf" :show-year="showTrackYears" />
 
     <EmptyState v-if="!page.shelves.length" title="Nothing here yet" />
 

@@ -99,7 +99,24 @@ function isExplicit(badges: Json): boolean {
 }
 
 const DURATION = /^\d{1,2}(:\d{2}){1,2}$/;
+const YEAR = /\b(19\d{2}|20\d{2})\b/;
+const EXACT_YEAR = /^(19\d{2}|20\d{2})$/;
 const PLAYS = /^(?:<\s*)?[\d.,]+(?:\s*[KMBT])?\s+(?:de\s+)?(?:plays?|views?|reproducciones|vistas)$/i;
+
+/** Extracts a 4-digit release year (1900–2099) from a subtitle or ISO date string. */
+export function extractYear(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  return value.match(YEAR)?.[1];
+}
+
+function yearInRuns(list: Json[]): string | undefined {
+  for (const run of list) {
+    if (run.navigationEndpoint) continue;
+    const value = String(run.text ?? "").trim();
+    if (EXACT_YEAR.test(value)) return value;
+  }
+  return undefined;
+}
 
 /** Extracts a play/view count like "55M plays" or "1.2B plays" from unlinked flex-column runs. */
 function playsIn(columns: Json[]): string | undefined {
@@ -207,6 +224,7 @@ export function parseListItem(r: Json): MediaItem | null {
     duration:
       text(r.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer?.text) ||
       subtitleRuns.map((run) => run.text).find((t: string) => DURATION.test(t)),
+    year: yearInRuns(subtitleRuns),
     plays: playsIn(columns),
     setVideoId: r.playlistItemData?.playlistSetVideoId,
     explicit: isExplicit(r.badges),
@@ -301,11 +319,13 @@ function firstPlaylistIdIn(node: Json, skipPrefix?: string): string | undefined 
 function parseResponsiveHeader(h: Json, browseId: string): PageHeader {
   const strapline = runs(h.straplineTextOne);
   const linked = linksIn(strapline).artists;
+  const subtitle = text(h.subtitle);
   return {
     kind: browseId.startsWith("MPRE") ? "album" : browseId.startsWith("VL") ? "playlist" : "other",
     title: text(h.title),
-    subtitle: text(h.subtitle),
+    subtitle,
     secondSubtitle: text(h.secondSubtitle) || undefined,
+    year: extractYear(subtitle),
     description: text(h.description?.musicDescriptionShelfRenderer?.description) || undefined,
     thumbnail: thumbnailOf(h.thumbnail, 720),
     artists: linked.length ? linked : strapline.length ? [{ name: text(h.straplineTextOne) }] : [],
@@ -365,8 +385,35 @@ export function parseBrowse(raw: Json, browseId: string): BrowsePage {
       if (!item.artists.length) item.artists = header.artists;
       item.thumbnail ??= header.thumbnail;
       item.album ??= album;
+      item.year ??= header.year;
     }
     header.plays ??= summarizeAlbumPlays(tracks);
+  }
+
+  // Artist pages carry album/single release years in their own carousels; cross-link them onto
+  // Top songs right away with zero extra network calls.
+  if (header?.kind === "artist") {
+    const yearByAlbumId = new Map<string, string>();
+    const yearByAlbumTitle = new Map<string, string>();
+    for (const shelf of shelves) {
+      for (const item of shelf.items) {
+        if (item.kind !== "album") continue;
+        const year = item.year ?? extractYear(item.subtitle);
+        if (!year) continue;
+        item.year ??= year;
+        if (item.browseId) yearByAlbumId.set(item.browseId, year);
+        const key = item.title.trim().toLowerCase();
+        if (key && !yearByAlbumTitle.has(key)) yearByAlbumTitle.set(key, year);
+      }
+    }
+    for (const shelf of shelves) {
+      for (const item of shelf.items) {
+        if (item.year || !item.album) continue;
+        const byId = item.album.browseId ? yearByAlbumId.get(item.album.browseId) : undefined;
+        const byTitle = yearByAlbumTitle.get(item.album.name.trim().toLowerCase());
+        item.year = byId ?? byTitle;
+      }
+    }
   }
 
   // Playlists continue their track list; other pages continue with more shelves.
@@ -466,6 +513,7 @@ export function parseQueueItem(node: Json, index: number): QueueEntry | null {
   if (!r?.videoId) return null;
   const bylineRuns = runs(r.longBylineText).length ? runs(r.longBylineText) : runs(r.shortBylineText);
   const { artists: artistLinks, album } = linksIn(bylineRuns);
+  const year = yearInRuns(bylineRuns);
   return {
     index,
     videoId: r.videoId,
@@ -473,6 +521,7 @@ export function parseQueueItem(node: Json, index: number): QueueEntry | null {
     artists: text(r.shortBylineText) || text(r.longBylineText),
     ...(artistLinks.length ? { artistLinks } : {}),
     ...(album ? { album } : {}),
+    ...(year ? { year } : {}),
     thumbnail: thumbnailOf(r.thumbnail, 120),
     duration: text(r.lengthText) || undefined,
     selected: Boolean(r.selected),

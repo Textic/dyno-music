@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ChevronDown, Disc3, Ellipsis, ListMusic, MicVocal } from "lucide-vue-next";
+import { Calendar, ChevronDown, Disc3, Ellipsis, ListMusic, MicVocal } from "lucide-vue-next";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ArtistLinks from "@/main/components/ArtistLinks.vue";
 import CoverImage from "@/main/components/CoverImage.vue";
@@ -9,6 +9,7 @@ import SeekBar from "@/main/components/player/SeekBar.vue";
 import TransportControls from "@/main/components/player/TransportControls.vue";
 import VolumeControl from "@/main/components/player/VolumeControl.vue";
 import { browseRoute, currentTrackToMediaItem, queueEntryToMediaItem, trackArtistLinks } from "@/main/composables/useMedia";
+import { resolveTrackYear } from "@/main/services/trackYear";
 import { usePlayerStore } from "@/main/stores/player";
 import { useUiStore } from "@/main/stores/ui";
 import EmptyState from "@/main/components/brand/EmptyState.vue";
@@ -50,6 +51,26 @@ const currentIndex = computed(() => player.queue.findIndex((e) => e.selected));
 const currentArtists = computed(() => (player.track && !player.state.isAd ? trackArtistLinks(player.track, player.queue) : []));
 const currentItem = computed(() =>
   player.track && !player.state.isAd ? currentTrackToMediaItem(player.track, player.queue) : null,
+);
+
+const fetchedYear = ref<string | undefined>(undefined);
+const displayYear = computed(() => (player.state.isAd ? undefined : (currentItem.value?.year ?? fetchedYear.value)));
+let yearRequestId = 0;
+
+watch(
+  () => [ui.nowPlayingOpen, player.track?.videoId, currentItem.value?.year, currentItem.value?.album?.browseId, player.state.isAd] as const,
+  async ([open, videoId, knownYear, albumBrowseId, isAd]) => {
+    const reqId = ++yearRequestId;
+    if (knownYear || !videoId || isAd) {
+      fetchedYear.value = undefined;
+      return;
+    }
+    if (!open) return;
+    fetchedYear.value = undefined;
+    const year = await resolveTrackYear(videoId, albumBrowseId);
+    if (reqId === yearRequestId) fetchedYear.value = year;
+  },
+  { immediate: true },
 );
 
 function close(): void {
@@ -194,16 +215,29 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
             <ArtistLinks v-if="currentArtists.length" :artists="currentArtists" />
             <template v-else>{{ player.artistNames }}</template>
           </p>
-          <p v-if="player.track.album" class="flex items-center gap-1.5 truncate text-sm text-ink-faint">
-            <Disc3 class="size-3.5" />
-            <RouterLink
-              v-if="currentItem?.album?.browseId"
-              :to="browseRoute(currentItem.album.browseId)"
-              class="hover:text-ink hover:underline"
-            >
-              {{ player.track.album }}
-            </RouterLink>
-            <span v-else>{{ player.track.album }}</span>
+          <p
+            v-if="player.track.album || displayYear"
+            class="flex max-w-full items-center justify-center gap-1.5 truncate text-sm text-ink-faint"
+          >
+            <template v-if="player.track.album">
+              <Disc3 class="size-3.5 shrink-0" />
+              <RouterLink
+                v-if="currentItem?.album?.browseId"
+                :to="browseRoute(currentItem.album.browseId)"
+                class="truncate hover:text-ink hover:underline"
+              >
+                {{ player.track.album }}
+              </RouterLink>
+              <span v-else class="truncate">{{ player.track.album }}</span>
+              <template v-if="displayYear">
+                <span aria-hidden="true">•</span>
+                <span class="shrink-0 tabular-nums">{{ displayYear }}</span>
+              </template>
+            </template>
+            <template v-else-if="displayYear">
+              <Calendar class="size-3.5 shrink-0" />
+              <span class="tabular-nums">{{ displayYear }}</span>
+            </template>
           </p>
         </div>
 

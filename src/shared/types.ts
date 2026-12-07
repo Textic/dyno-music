@@ -12,6 +12,7 @@ export interface Track {
   title: string;
   artists: Artist[];
   album?: string;
+  year?: string;
   thumbnail: string;
   durationSec: number;
 }
@@ -60,6 +61,7 @@ export interface SeedTrack {
   subtitle?: string;
   artists?: SeedLink[];
   album?: SeedLink;
+  year?: string;
   thumbnail?: string;
   duration?: string;
 }

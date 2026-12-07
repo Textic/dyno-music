@@ -48,6 +48,7 @@ export function queueEntryToMediaItem(entry: QueueEntry): MediaItem {
     videoId: entry.videoId,
     artists: entry.artistLinks?.length ? entry.artistLinks : entry.artists ? [{ name: entry.artists }] : [],
     album: entry.album,
+    year: entry.year,
     duration: entry.duration,
   };
 }
@@ -63,6 +64,7 @@ export function currentTrackToMediaItem(track: Track, queue: QueueEntry[]): Medi
     videoId: track.videoId,
     artists,
     album: entry?.album ?? (track.album ? { name: track.album } : undefined),
+    year: track.year ?? entry?.year,
   };
 }
 
