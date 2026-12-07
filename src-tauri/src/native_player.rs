@@ -61,7 +61,8 @@ pub struct QueueEntry {
     pub selected: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 struct QueueTrack {
     video_id: String,
     title: String,
@@ -72,6 +73,22 @@ struct QueueTrack {
     thumbnail: String,
     duration_text: Option<String>,
     duration_sec: f64,
+}
+
+impl Default for QueueTrack {
+    fn default() -> Self {
+        Self {
+            video_id: String::new(),
+            title: String::new(),
+            artists_text: String::new(),
+            artist_links: Vec::new(),
+            album: None,
+            year: None,
+            thumbnail: String::new(),
+            duration_text: None,
+            duration_sec: 0.0,
+        }
+    }
 }
 
 impl QueueTrack {
@@ -166,10 +183,16 @@ struct CachedStream {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(rename_all = "camelCase", default)]
 struct SavedPlayback {
     volume: f64,
     muted: bool,
+    repeat: RepeatMode,
+    shuffle: bool,
+    queue: Vec<QueueTrack>,
+    current_index: Option<usize>,
+    position_sec: f64,
+    playlist_id: Option<String>,
 }
 
 impl Default for SavedPlayback {
@@ -177,6 +200,12 @@ impl Default for SavedPlayback {
         Self {
             volume: 100.0,
             muted: false,
+            repeat: RepeatMode::None,
+            shuffle: false,
+            queue: Vec::new(),
+            current_index: None,
+            position_sec: 0.0,
+            playlist_id: None,
         }
     }
 }
@@ -195,6 +224,12 @@ struct CoordinatorState {
     current_playlist_id: Option<String>,
     override_duration_sec: Option<f64>,
     last_track_video_id: Option<String>,
+    /// True once `AudioCmd::Start` has loaded the active track into the audio engine.
+    audio_loaded: bool,
+    /// Position to resume from when `audio_loaded` is false (e.g. restored session or post-error).
+    restored_position_sec: Option<f64>,
+    stall_recovery_count: u8,
+    last_stall_at: Option<Instant>,
 }
 
 pub struct NativePlayer {
@@ -232,6 +267,25 @@ pub fn init(app: &AppHandle) -> Arc<NativePlayer> {
     audio.send(AudioCmd::SetVolume(saved.volume as f32));
     audio.send(AudioCmd::SetMuted(saved.muted));
 
+    let restored_index = if saved.queue.is_empty() {
+        None
+    } else {
+        Some(saved.current_index.filter(|&i| i < saved.queue.len()).unwrap_or(0))
+    };
+    let restored_track = restored_index.and_then(|i| saved.queue.get(i));
+    let restored_pos = restored_track.map(|t| {
+        let pos = saved.position_sec.max(0.0);
+        if t.duration_sec > 2.0 && pos >= t.duration_sec - 2.0 {
+            0.0
+        } else {
+            pos
+        }
+    });
+    let restored_video_id = restored_track.map(|t| t.video_id.clone());
+    if let Some(pos) = restored_pos {
+        audio.set_position_hint(pos);
+    }
+
     let solver = Arc::new(JsSolver::new(data_dir));
     let controller = Arc::new(NativePlayer {
         app: app.clone(),
@@ -239,34 +293,56 @@ pub fn init(app: &AppHandle) -> Arc<NativePlayer> {
         solver,
         persist_path,
         state: Mutex::new(CoordinatorState {
-            queue: Vec::new(),
-            current_index: None,
-            status: PlayerStatus::Idle,
+            queue: saved.queue,
+            current_index: restored_index,
+            status: if restored_index.is_some() {
+                PlayerStatus::Paused
+            } else {
+                PlayerStatus::Idle
+            },
             volume: saved.volume.clamp(0.0, 100.0),
             muted: saved.muted,
-            repeat: RepeatMode::None,
-            shuffle: false,
+            repeat: saved.repeat,
+            shuffle: saved.shuffle,
             like_status: LikeStatus::Indifferent,
             generation: 0,
             active_media: None,
-            current_playlist_id: None,
+            current_playlist_id: saved.playlist_id,
             override_duration_sec: None,
-            last_track_video_id: None,
+            last_track_video_id: restored_video_id.clone(),
+            audio_loaded: false,
+            restored_position_sec: restored_pos,
+            stall_recovery_count: 0,
+            last_stall_at: None,
         }),
         stream_cache: Mutex::new(HashMap::new()),
     });
 
-    // Seed Hub::player with persisted volume/mute immediately.
+    // Seed Hub::queue and Hub::player immediately so the UI never flashes "Nothing playing".
+    controller.publish_queue();
     controller.publish_state(true);
 
-    // Pre-warm TLS connections, visitorData, and QuickJS ejs bytecode in background so first play is fast.
+    // Pre-warm TLS connections, visitorData, QuickJS solver, and the restored track's stream/like status.
     let warm_solver = Arc::clone(&controller.solver);
+    let warm_ctrl = Arc::clone(&controller);
     tauri::async_runtime::spawn(async move {
         let _ = ytm_api::current_visitor_data().await;
         let _ = warm_solver.player().await;
+        if let Some(vid) = restored_video_id {
+            let quality = settings::current(&warm_ctrl.app).audio_quality;
+            let _ = warm_ctrl.resolve_cached(&vid, quality, false).await;
+            if let Ok(status) = fetch_like_status(&warm_ctrl.app, &vid).await {
+                let mut st = warm_ctrl.state.lock().unwrap();
+                if st.generation == 0 && st.last_track_video_id.as_deref() == Some(vid.as_str()) {
+                    st.like_status = status;
+                    drop(st);
+                    warm_ctrl.publish_state(true);
+                }
+            }
+        }
     });
 
-    // Handle audio engine completion / device error events.
+    // Handle audio engine completion / stall / device error events.
     let evt_ctrl = Arc::clone(&controller);
     std::thread::Builder::new()
         .name("dyno-player-events".into())
@@ -277,10 +353,11 @@ pub fn init(app: &AppHandle) -> Arc<NativePlayer> {
         })
         .expect("failed to spawn audio event loop");
 
-    // Periodic position reporter while playing (every 1s so SeekBar/lyrics/Discord/SMTC stay fresh).
+    // Periodic position reporter while playing (every 900ms) + periodic persistence (~9s).
     let tick_ctrl = Arc::clone(&controller);
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(900));
+        let mut ticks = 0u32;
         loop {
             interval.tick().await;
             let playing = {
@@ -289,6 +366,10 @@ pub fn init(app: &AppHandle) -> Arc<NativePlayer> {
             };
             if playing {
                 tick_ctrl.publish_state(false);
+                ticks = ticks.wrapping_add(1);
+                if ticks.is_multiple_of(10) {
+                    tick_ctrl.persist_now();
+                }
             }
         }
     });
@@ -298,6 +379,11 @@ pub fn init(app: &AppHandle) -> Arc<NativePlayer> {
 }
 
 impl NativePlayer {
+    pub fn persist_now(&self) {
+        let st = self.state.lock().unwrap();
+        self.save_playback(&st);
+    }
+
     pub fn dispatch(self: &Arc<Self>, cmd: PlayerCommand) {
         let this = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
@@ -308,20 +394,24 @@ impl NativePlayer {
     async fn handle_command(self: &Arc<Self>, cmd: PlayerCommand) {
         match cmd {
             PlayerCommand::Play => {
-                let need_start = {
+                let start_req = {
                     let mut st = self.state.lock().unwrap();
                     if st.status == PlayerStatus::Paused {
-                        st.status = PlayerStatus::Playing;
-                        self.audio.send(AudioCmd::Resume);
-                        None
+                        if st.audio_loaded {
+                            st.status = PlayerStatus::Playing;
+                            self.audio.send(AudioCmd::Resume);
+                            None
+                        } else {
+                            st.current_index.map(|idx| (idx, st.restored_position_sec))
+                        }
                     } else if matches!(st.status, PlayerStatus::Idle | PlayerStatus::Ended) {
-                        st.current_index
+                        st.current_index.map(|idx| (idx, None))
                     } else {
                         None
                     }
                 };
-                if let Some(idx) = need_start {
-                    self.start_index(idx).await;
+                if let Some((idx, resume_pos)) = start_req {
+                    self.start_index_at(idx, resume_pos, false).await;
                 } else {
                     self.publish_state(true);
                 }
@@ -331,7 +421,9 @@ impl NativePlayer {
                     let mut st = self.state.lock().unwrap();
                     if matches!(st.status, PlayerStatus::Playing | PlayerStatus::Buffering) {
                         st.status = PlayerStatus::Paused;
+                        st.restored_position_sec = Some(self.audio.current_position_sec());
                         self.audio.send(AudioCmd::Pause);
+                        self.save_playback(&st);
                     }
                 }
                 self.publish_state(true);
@@ -340,7 +432,7 @@ impl NativePlayer {
                 enum Action {
                     Pause,
                     Resume,
-                    Start(usize),
+                    Start(usize, Option<f64>),
                     None,
                 }
                 let action = {
@@ -348,14 +440,22 @@ impl NativePlayer {
                     match st.status {
                         PlayerStatus::Playing | PlayerStatus::Buffering => {
                             st.status = PlayerStatus::Paused;
+                            st.restored_position_sec = Some(self.audio.current_position_sec());
+                            self.save_playback(&st);
                             Action::Pause
                         }
                         PlayerStatus::Paused => {
-                            st.status = PlayerStatus::Playing;
-                            Action::Resume
+                            if st.audio_loaded {
+                                st.status = PlayerStatus::Playing;
+                                Action::Resume
+                            } else if let Some(idx) = st.current_index {
+                                Action::Start(idx, st.restored_position_sec)
+                            } else {
+                                Action::None
+                            }
                         }
                         PlayerStatus::Idle | PlayerStatus::Ended => match st.current_index {
-                            Some(idx) => Action::Start(idx),
+                            Some(idx) => Action::Start(idx, None),
                             None => Action::None,
                         },
                     }
@@ -369,7 +469,7 @@ impl NativePlayer {
                         self.audio.send(AudioCmd::Resume);
                         self.publish_state(true);
                     }
-                    Action::Start(idx) => self.start_index(idx).await,
+                    Action::Start(idx, resume_pos) => self.start_index_at(idx, resume_pos, false).await,
                     Action::None => {}
                 }
             }
@@ -397,21 +497,41 @@ impl NativePlayer {
                 if let Some(idx) = target_idx {
                     self.start_index(idx).await;
                 } else {
-                    let generation = self.state.lock().unwrap().generation;
-                    self.audio.send(AudioCmd::Seek {
-                        generation,
-                        position: Duration::ZERO,
-                    });
+                    let (generation, audio_loaded) = {
+                        let mut st = self.state.lock().unwrap();
+                        if !st.audio_loaded {
+                            st.restored_position_sec = Some(0.0);
+                            self.audio.set_position_hint(0.0);
+                            self.save_playback(&st);
+                        }
+                        (st.generation, st.audio_loaded)
+                    };
+                    if audio_loaded {
+                        self.audio.send(AudioCmd::Seek {
+                            generation,
+                            position: Duration::ZERO,
+                        });
+                    }
                     self.publish_state(true);
                 }
             }
             PlayerCommand::Seek { position_sec } => {
-                let generation = self.state.lock().unwrap().generation;
                 let clamped = position_sec.max(0.0);
-                self.audio.send(AudioCmd::Seek {
-                    generation,
-                    position: Duration::from_secs_f64(clamped),
-                });
+                let (generation, audio_loaded) = {
+                    let mut st = self.state.lock().unwrap();
+                    st.restored_position_sec = Some(clamped);
+                    if !st.audio_loaded {
+                        self.audio.set_position_hint(clamped);
+                    }
+                    self.save_playback(&st);
+                    (st.generation, st.audio_loaded)
+                };
+                if audio_loaded {
+                    self.audio.send(AudioCmd::Seek {
+                        generation,
+                        position: Duration::from_secs_f64(clamped),
+                    });
+                }
                 self.publish_state(true);
             }
             PlayerCommand::Volume { value } => {
@@ -441,6 +561,7 @@ impl NativePlayer {
                         RepeatMode::All => RepeatMode::One,
                         RepeatMode::One => RepeatMode::None,
                     };
+                    self.save_playback(&st);
                 }
                 self.publish_state(true);
             }
@@ -448,12 +569,14 @@ impl NativePlayer {
                 let should_emit_queue = {
                     let mut st = self.state.lock().unwrap();
                     st.shuffle = !st.shuffle;
-                    if st.shuffle && st.queue.len() > 2 {
+                    let changed = if st.shuffle && st.queue.len() > 2 {
                         shuffle_upcoming(&mut st);
                         true
                     } else {
                         false
-                    }
+                    };
+                    self.save_playback(&st);
+                    changed
                 };
                 if should_emit_queue {
                     self.publish_queue();
@@ -521,6 +644,7 @@ impl NativePlayer {
                     }
                 };
                 if moved {
+                    self.persist_now();
                     self.publish_queue();
                 }
             }
@@ -541,6 +665,7 @@ impl NativePlayer {
                     }
                 };
                 if removed {
+                    self.persist_now();
                     self.publish_queue();
                 }
             }
@@ -573,6 +698,9 @@ impl NativePlayer {
                 st.current_playlist_id = playlist_id.clone();
                 st.override_duration_sec = None;
                 st.shuffle = false;
+                st.audio_loaded = false;
+                st.restored_position_sec = None;
+                st.stall_recovery_count = 0;
                 let seed_track = seed.map(|s| QueueTrack::from_seed(vid.clone(), s));
                 if let Some(ref st_seed) = seed_track {
                     st.queue = vec![st_seed.clone()];
@@ -642,6 +770,7 @@ impl NativePlayer {
                             if initial_like != LikeStatus::Indifferent {
                                 st.like_status = initial_like;
                             }
+                            this_for_next.save_playback(&st);
                             should_pre_resolve = st.status == PlayerStatus::Playing;
                         }
                         this_for_next.publish_queue();
@@ -660,7 +789,7 @@ impl NativePlayer {
                 }
             };
 
-            let play_fut = self.load_and_play(watch_gen, vid);
+            let play_fut = self.load_and_play(watch_gen, vid, None, false);
             tokio::join!(queue_fut, play_fut);
             return;
         }
@@ -674,6 +803,9 @@ impl NativePlayer {
             st.generation += 1;
             st.status = PlayerStatus::Buffering;
             st.override_duration_sec = None;
+            st.audio_loaded = false;
+            st.restored_position_sec = None;
+            st.stall_recovery_count = 0;
             st.generation
         };
         self.audio.send(AudioCmd::Stop);
@@ -739,6 +871,7 @@ impl NativePlayer {
                         st.queue.len()
                     };
                     st.queue.splice(insert_at..insert_at, items);
+                    self.save_playback(&st);
                 }
                 self.publish_queue();
             }
@@ -823,6 +956,16 @@ impl NativePlayer {
     }
 
     async fn start_index(self: &Arc<Self>, idx: usize) {
+        self.start_index_at(idx, None, false).await;
+    }
+
+    async fn start_index_at(
+        self: &Arc<Self>,
+        idx: usize,
+        resume_pos_sec: Option<f64>,
+        reopen_output: bool,
+    ) {
+        let initial_pos = resume_pos_sec.filter(|&p| p > 0.25).map(Duration::from_secs_f64);
         let (track_info, generation) = {
             let mut st = self.state.lock().unwrap();
             let Some(item) = st.queue.get(idx).cloned() else { return };
@@ -834,14 +977,23 @@ impl NativePlayer {
             st.current_index = Some(idx);
             st.status = PlayerStatus::Buffering;
             st.override_duration_sec = None;
+            st.audio_loaded = false;
+            st.restored_position_sec = resume_pos_sec;
+            if !reopen_output {
+                st.stall_recovery_count = 0;
+            }
             if st.last_track_video_id.as_deref() != Some(item.video_id.as_str()) {
                 st.like_status = LikeStatus::Indifferent;
                 st.last_track_video_id = Some(item.video_id.clone());
             }
+            self.save_playback(&st);
             (item, generation)
         };
 
         self.audio.send(AudioCmd::Stop);
+        if let Some(pos) = resume_pos_sec {
+            self.audio.set_position_hint(pos);
+        }
         self.publish_queue();
         self.publish_state(true);
 
@@ -860,10 +1012,17 @@ impl NativePlayer {
             }
         });
 
-        self.load_and_play(generation, track_info.video_id).await;
+        self.load_and_play(generation, track_info.video_id, initial_pos, reopen_output)
+            .await;
     }
 
-    async fn load_and_play(self: &Arc<Self>, generation: u64, video_id: String) {
+    async fn load_and_play(
+        self: &Arc<Self>,
+        generation: u64,
+        video_id: String,
+        initial_position: Option<Duration>,
+        reopen_output: bool,
+    ) {
         let quality = settings::current(&self.app).audio_quality;
         let resolved = match self.resolve_cached(&video_id, quality, false).await {
             Ok(s) => s,
@@ -941,6 +1100,7 @@ impl NativePlayer {
                 let mut st = self.state.lock().unwrap();
                 if st.generation == generation {
                     st.status = PlayerStatus::Paused;
+                    st.audio_loaded = false;
                     drop(st);
                     self.publish_state(true);
                 }
@@ -960,11 +1120,16 @@ impl NativePlayer {
                 return;
             }
             st.status = PlayerStatus::Playing;
+            st.audio_loaded = true;
+            st.restored_position_sec = None;
+            self.save_playback(&st);
         }
         self.audio.send(AudioCmd::Start {
             generation,
             decoder,
             loudness_db,
+            initial_position,
+            reopen_output,
         });
         self.publish_state(true);
         self.pre_resolve_following(generation);
@@ -981,6 +1146,69 @@ impl NativePlayer {
                 tauri::async_runtime::spawn(async move {
                     this.advance(false).await;
                 });
+            }
+            AudioEvent::Stalled {
+                generation,
+                position_sec,
+            } => {
+                enum Recovery {
+                    Restart { idx: usize, video_id: String, pos: f64 },
+                    GiveUp,
+                    Ignore,
+                }
+                let recovery = {
+                    let mut st = self.state.lock().unwrap();
+                    if st.generation != generation || !matches!(st.status, PlayerStatus::Playing | PlayerStatus::Buffering) {
+                        Recovery::Ignore
+                    } else {
+                        let recent = st.last_stall_at.is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+                        if !recent {
+                            st.stall_recovery_count = 0;
+                        }
+                        if st.stall_recovery_count >= 2 {
+                            st.status = PlayerStatus::Paused;
+                            st.audio_loaded = false;
+                            st.restored_position_sec = Some(position_sec);
+                            self.save_playback(&st);
+                            Recovery::GiveUp
+                        } else if let Some(idx) = st.current_index
+                            && let Some(video_id) = st.queue.get(idx).map(|t| t.video_id.clone())
+                        {
+                            st.stall_recovery_count += 1;
+                            st.last_stall_at = Some(Instant::now());
+                            st.audio_loaded = false;
+                            if let Some(prev) = st.active_media.take() {
+                                prev.cancel();
+                            }
+                            Recovery::Restart {
+                                idx,
+                                video_id,
+                                pos: position_sec,
+                            }
+                        } else {
+                            Recovery::Ignore
+                        }
+                    }
+                };
+                match recovery {
+                    Recovery::Restart { idx, video_id, pos } => {
+                        eprintln!("[player] audio stalled at {pos:.1}s; reopening output device and resuming");
+                        self.invalidate_stream_cache(&video_id);
+                        let this = Arc::clone(self);
+                        tauri::async_runtime::spawn(async move {
+                            this.start_index_at(idx, Some(pos), true).await;
+                        });
+                    }
+                    Recovery::GiveUp => {
+                        emit_ui(
+                            &self.app,
+                            "player://log",
+                            json!({ "level": "warn", "message": "Audio output stalled; paused playback" }),
+                        );
+                        self.publish_state(true);
+                    }
+                    Recovery::Ignore => {}
+                }
             }
             AudioEvent::Error(err) => {
                 emit_ui(&self.app, "player://log", json!({ "level": "error", "message": err }));
@@ -1041,6 +1269,8 @@ impl NativePlayer {
             }
             let pos = if st.status == PlayerStatus::Ended {
                 track.as_ref().map(|t| t.duration_sec).unwrap_or(0.0)
+            } else if !st.audio_loaded {
+                st.restored_position_sec.unwrap_or_else(|| self.audio.current_position_sec())
             } else {
                 self.audio.current_position_sec()
             };
@@ -1076,9 +1306,31 @@ impl NativePlayer {
 
     fn save_playback(&self, st: &CoordinatorState) {
         let Some(path) = &self.persist_path else { return };
+        // Keep up to 100 entries centered around the active track so playback.json stays small.
+        const MAX_SAVED_QUEUE: usize = 100;
+        let (queue, current_index) = if st.queue.len() <= MAX_SAVED_QUEUE {
+            (st.queue.clone(), st.current_index)
+        } else {
+            let cur = st.current_index.unwrap_or(0);
+            let half = MAX_SAVED_QUEUE / 2;
+            let start = cur.saturating_sub(half).min(st.queue.len() - MAX_SAVED_QUEUE);
+            let end = (start + MAX_SAVED_QUEUE).min(st.queue.len());
+            (st.queue[start..end].to_vec(), st.current_index.map(|i| i.saturating_sub(start)))
+        };
+        let position_sec = if !st.audio_loaded {
+            st.restored_position_sec.unwrap_or(0.0)
+        } else {
+            self.audio.current_position_sec()
+        };
         let saved = SavedPlayback {
             volume: st.volume,
             muted: st.muted,
+            repeat: st.repeat,
+            shuffle: st.shuffle,
+            queue,
+            current_index,
+            position_sec,
+            playlist_id: st.current_playlist_id.clone(),
         };
         if let Ok(raw) = serde_json::to_string_pretty(&saved) {
             let _ = fs::write(path, raw);
@@ -1508,5 +1760,48 @@ mod tests {
         assert_eq!(tracks[0].title, "Album Opener");
         assert_eq!(tracks[0].duration_sec, 245.0);
         assert_eq!(tracks[1].video_id, "vrTrack2");
+    }
+
+    #[test]
+    fn deserializes_legacy_and_full_saved_playback() {
+        let legacy: SavedPlayback = serde_json::from_str(r#"{"volume":65.0,"muted":true}"#).unwrap();
+        assert_eq!(legacy.volume, 65.0);
+        assert!(legacy.muted);
+        assert!(legacy.queue.is_empty());
+        assert_eq!(legacy.current_index, None);
+
+        let full = SavedPlayback {
+            volume: 80.0,
+            muted: false,
+            repeat: RepeatMode::All,
+            shuffle: true,
+            queue: vec![QueueTrack {
+                video_id: "vid1".into(),
+                title: "Track One".into(),
+                artists_text: "Artist".into(),
+                artist_links: vec![MediaLink {
+                    name: "Artist".into(),
+                    browse_id: Some("UC1".into()),
+                }],
+                album: Some(MediaLink {
+                    name: "Album".into(),
+                    browse_id: Some("MPRE1".into()),
+                }),
+                year: Some("2020".into()),
+                thumbnail: "https://example.com/thumb.jpg".into(),
+                duration_text: Some("3:10".into()),
+                duration_sec: 190.0,
+            }],
+            current_index: Some(0),
+            position_sec: 42.5,
+            playlist_id: Some("PL123".into()),
+        };
+        let encoded = serde_json::to_string(&full).unwrap();
+        let decoded: SavedPlayback = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.queue.len(), 1);
+        assert_eq!(decoded.queue[0].year.as_deref(), Some("2020"));
+        assert_eq!(decoded.current_index, Some(0));
+        assert_eq!(decoded.position_sec, 42.5);
+        assert_eq!(decoded.repeat, RepeatMode::All);
     }
 }
