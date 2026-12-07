@@ -480,11 +480,12 @@ async fn fetch_block(
                 return Ok(bytes);
             }
             Ok(resp) if resp.status() == reqwest::StatusCode::FORBIDDEN => {
-                // Attempt stream refresh (falling back to HLS/web_music if progressive fails mid-file).
+                // First 403 retry refreshes a fresh progressive URL at the same byte offset;
+                // second retry falls back to HLS.
                 let mut count = refresh_lock.lock().await;
                 if *count < 2 {
                     *count += 1;
-                    let use_hls = *count >= 1;
+                    let use_hls = *count >= 2;
                     if let Ok(next_media) = (refresh)(use_hls).await {
                         let switched_to_hls = matches!(next_media, StreamMedia::Hls { .. });
                         *source.write().await = next_media;

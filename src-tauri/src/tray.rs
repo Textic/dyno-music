@@ -38,7 +38,12 @@ fn on_menu(app: &AppHandle, id: &str) {
             }
             return;
         }
-        "quit" => return app.exit(0),
+        "quit" => {
+            if let Some(player) = app.try_state::<std::sync::Arc<crate::native_player::NativePlayer>>() {
+                player.persist_now();
+            }
+            return app.exit(0);
+        }
         _ => return,
     };
     if let Err(err) = send_command(app, &command) {

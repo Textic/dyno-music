@@ -17,6 +17,8 @@ pub enum AudioCmd {
         generation: u64,
         decoder: TrackDecoder,
         loudness_db: Option<f32>,
+        initial_position: Option<Duration>,
+        reopen_output: bool,
     },
     Seek {
         generation: u64,
@@ -31,6 +33,9 @@ pub enum AudioCmd {
 
 pub enum AudioEvent {
     Finished { generation: u64 },
+    /// Playback remained stuck with zero progress while unpaused (e.g. WASAPI device invalidated
+    /// after sleep/device switch or expired stream); coordinator should reopen output & resume.
+    Stalled { generation: u64, position_sec: f64 },
     Error(String),
 }
 
@@ -81,8 +86,14 @@ impl AudioHandle {
         }
         let sampled = self.sampled_instant_ms.load(Ordering::Relaxed);
         let now = self.now_ms();
-        let elapsed = now.saturating_sub(sampled);
+        // Bound interpolation so a stalled output device never makes the UI clock drift ahead and snap back.
+        let elapsed = now.saturating_sub(sampled).min(350);
         (base + elapsed) as f64 / 1000.0
+    }
+
+    pub fn set_position_hint(&self, pos_sec: f64) {
+        let ms = (pos_sec.max(0.0) * 1000.0) as u64;
+        self.sync_clock(ms, false);
     }
 
     pub fn is_playing(&self) -> bool {
@@ -126,12 +137,16 @@ fn open_output() -> anyhow::Result<OutputSlot> {
 }
 
 fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx: Sender<AudioEvent>) {
+    const STALL_TIMEOUT: Duration = Duration::from_millis(1200);
+
     let mut output: Option<OutputSlot> = None;
     let mut volume_pct: f32 = 100.0;
     let mut muted = false;
     let mut loudness_db: Option<f32> = None;
     let mut active_gen: u64 = 0;
     let mut has_track = false;
+    let mut last_pos_ms: u64 = 0;
+    let mut last_progress_at = Instant::now();
 
     let apply_volume = |slot: &Option<OutputSlot>, vol: f32, is_muted: bool, ldb: Option<f32>| {
         if let Some(out) = slot {
@@ -152,7 +167,12 @@ fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx
                     generation,
                     decoder,
                     loudness_db: track_loudness,
+                    initial_position,
+                    reopen_output,
                 } => {
+                    if reopen_output {
+                        output = None;
+                    }
                     if output.is_none() {
                         match open_output() {
                             Ok(slot) => output = Some(slot),
@@ -167,14 +187,27 @@ fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx
                     loudness_db = track_loudness;
                     has_track = true;
 
+                    let mut start_ms = 0u64;
                     if let Some(ref mut slot) = output {
                         slot.player.stop();
                         slot.player = Player::connect_new(slot.sink.mixer());
                         slot.player.set_volume(compute_gain(volume_pct, muted, loudness_db));
+                        slot.player.pause();
                         slot.player.append(decoder);
+                        if let Some(pos) = initial_position
+                            && pos > Duration::ZERO
+                        {
+                            if let Err(err) = slot.player.try_seek(pos) {
+                                eprintln!("[audio] initial seek failed: {err}");
+                            } else {
+                                start_ms = pos.as_millis() as u64;
+                            }
+                        }
                         slot.player.play();
                     }
-                    engine.sync_clock(0, true);
+                    last_pos_ms = start_ms;
+                    last_progress_at = Instant::now();
+                    engine.sync_clock(start_ms, true);
                 }
                 AudioCmd::Seek { generation, position } => {
                     if !has_track || generation != active_gen {
@@ -183,7 +216,10 @@ fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx
                     if let Some(ref slot) = output {
                         match slot.player.try_seek(position) {
                             Ok(()) => {
-                                engine.sync_clock(position.as_millis() as u64, !slot.player.is_paused());
+                                let pos_ms = position.as_millis() as u64;
+                                last_pos_ms = pos_ms;
+                                last_progress_at = Instant::now();
+                                engine.sync_clock(pos_ms, !slot.player.is_paused());
                             }
                             Err(err) => {
                                 eprintln!("[audio] seek failed: {err}");
@@ -195,6 +231,7 @@ fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx
                     if let Some(ref slot) = output {
                         slot.player.pause();
                         let pos_ms = slot.player.get_pos().as_millis() as u64;
+                        last_pos_ms = pos_ms;
                         engine.sync_clock(pos_ms, false);
                     } else {
                         engine.sync_clock(engine.position_anchor_ms.load(Ordering::Relaxed), false);
@@ -206,7 +243,16 @@ fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx
                     {
                         slot.player.play();
                         let pos_ms = slot.player.get_pos().as_millis() as u64;
+                        last_pos_ms = pos_ms;
+                        last_progress_at = Instant::now();
                         engine.sync_clock(pos_ms, true);
+                    } else {
+                        let pos_ms = engine.position_anchor_ms.load(Ordering::Relaxed);
+                        engine.sync_clock(pos_ms, false);
+                        let _ = evt_tx.send(AudioEvent::Stalled {
+                            generation: active_gen,
+                            position_sec: pos_ms as f64 / 1000.0,
+                        });
                     }
                 }
                 AudioCmd::Stop => {
@@ -215,6 +261,7 @@ fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx
                         slot.player.stop();
                         slot.player = Player::connect_new(slot.sink.mixer());
                     }
+                    last_pos_ms = 0;
                     engine.sync_clock(0, false);
                 }
                 AudioCmd::SetVolume(vol) => {
@@ -230,18 +277,35 @@ fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        if has_track
-            && let Some(ref slot) = output
-        {
-            if slot.player.empty() {
+        if has_track {
+            let mut stalled_at_ms = None;
+            if let Some(ref slot) = output {
+                if slot.player.empty() {
+                    has_track = false;
+                    engine.sync_clock(0, false);
+                    let _ = evt_tx.send(AudioEvent::Finished {
+                        generation: active_gen,
+                    });
+                } else if !slot.player.is_paused() {
+                    let pos_ms = slot.player.get_pos().as_millis() as u64;
+                    if pos_ms != last_pos_ms {
+                        last_pos_ms = pos_ms;
+                        last_progress_at = Instant::now();
+                        engine.sync_clock(pos_ms, true);
+                    } else if last_progress_at.elapsed() >= STALL_TIMEOUT {
+                        stalled_at_ms = Some(pos_ms);
+                    }
+                }
+            }
+            if let Some(pos_ms) = stalled_at_ms {
+                // Drop the dead OS audio sink so the coordinator's recovery reopens the current default device.
                 has_track = false;
-                engine.sync_clock(0, false);
-                let _ = evt_tx.send(AudioEvent::Finished {
+                output = None;
+                engine.sync_clock(pos_ms, false);
+                let _ = evt_tx.send(AudioEvent::Stalled {
                     generation: active_gen,
+                    position_sec: pos_ms as f64 / 1000.0,
                 });
-            } else if !slot.player.is_paused() {
-                let pos_ms = slot.player.get_pos().as_millis() as u64;
-                engine.sync_clock(pos_ms, true);
             }
         }
     }

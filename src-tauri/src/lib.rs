@@ -127,6 +127,9 @@ pub fn run() {
                             api.prevent_close();
                             let _ = window.hide();
                         } else {
+                            if let Some(player) = app.try_state::<std::sync::Arc<native_player::NativePlayer>>() {
+                                player.persist_now();
+                            }
                             app.exit(0);
                         }
                     }

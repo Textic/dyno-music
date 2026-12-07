@@ -109,8 +109,9 @@ export const usePlayerStore = defineStore("player", () => {
     ]);
     const snapshot = await api.getSnapshot();
     session.value = snapshot.session;
-    // Before the hidden page has reported anything, show the song it's about to restore.
-    const placeholder = !snapshot.session && !snapshot.state.track ? readLast() : null;
+    // Rust restores the last track & queue from playback.json; fall back to localStorage only
+    // on the first launch after upgrading from a version that didn't persist the queue yet.
+    const placeholder = !snapshot.state.track ? readLast() : null;
     if (placeholder) {
       state.value = placeholder;
       stateReceivedAt.value = performance.now();
@@ -182,7 +183,12 @@ export const usePlayerStore = defineStore("player", () => {
     play,
     playList,
     addToQueue,
-    toggle: () => command({ type: "toggle" }),
+    toggle: () => {
+      if (!queue.value.length && state.value.track?.videoId) {
+        return command({ type: "watch", videoId: state.value.track.videoId });
+      }
+      return command({ type: "toggle" });
+    },
     next: () => command({ type: "next" }),
     previous: () => command({ type: "previous" }),
     seek: (positionSec: number) => command({ type: "seek", positionSec }),
