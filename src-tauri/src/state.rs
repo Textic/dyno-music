@@ -51,6 +51,8 @@ pub struct Track {
     pub artists: Vec<Artist>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
     pub thumbnail: String,
     pub duration_sec: f64,
 }

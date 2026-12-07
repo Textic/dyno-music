@@ -31,6 +31,8 @@ export interface MediaItem {
   artists: Link[];
   album?: Link;
   duration?: string;
+  /** Release year when available (e.g. "2013"). */
+  year?: string;
   /** Play or view count text reported by YouTube Music (e.g. "55M plays", "1.2B plays"). */
   plays?: string;
   /** Identifies the entry inside a playlist (needed to remove it). */
@@ -51,6 +53,8 @@ export interface PageHeader {
   title: string;
   subtitle: string;
   secondSubtitle?: string;
+  /** Release year parsed from album/single headers (e.g. "2013"). */
+  year?: string;
   /** Estimated total plays across album tracks when YouTube Music provides per-track play counts. */
   plays?: string;
   description?: string;
@@ -94,6 +98,7 @@ export interface QueueEntry {
   /** Clickable artist links when InnerTube includes channel browseIds. */
   artistLinks?: Link[];
   album?: Link;
+  year?: string;
   thumbnail?: string;
   duration?: string;
   selected: boolean;

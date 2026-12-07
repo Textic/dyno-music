@@ -53,6 +53,8 @@ pub struct QueueEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<MediaLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<String>,
@@ -66,6 +68,7 @@ struct QueueTrack {
     artists_text: String,
     artist_links: Vec<MediaLink>,
     album: Option<MediaLink>,
+    year: Option<String>,
     thumbnail: String,
     duration_text: Option<String>,
     duration_sec: f64,
@@ -97,6 +100,7 @@ impl QueueTrack {
             title: self.title.clone(),
             artists,
             album: self.album.as_ref().map(|a| a.name.clone()),
+            year: self.year.clone(),
             thumbnail: upsize_thumbnail(&self.thumbnail, 544),
             duration_sec: self.duration_sec,
         }
@@ -110,6 +114,7 @@ impl QueueTrack {
             artists: self.artists_text.clone(),
             artist_links: self.artist_links.clone(),
             album: self.album.clone(),
+            year: self.year.clone(),
             thumbnail: (!self.thumbnail.is_empty()).then(|| upsize_thumbnail(&self.thumbnail, 120)),
             duration: self.duration_text.clone(),
             selected,
@@ -138,6 +143,7 @@ impl QueueTrack {
             name: a.name,
             browse_id: a.browse_id,
         });
+        let year = seed.year.filter(|y| is_valid_year(y));
         let duration_sec = seed.duration.as_deref().map(parse_duration_text).unwrap_or(0.0);
         Self {
             video_id,
@@ -145,6 +151,7 @@ impl QueueTrack {
             artists_text,
             artist_links,
             album,
+            year,
             thumbnail: seed.thumbnail.unwrap_or_default(),
             duration_text: seed.duration,
             duration_sec,
@@ -481,7 +488,7 @@ impl NativePlayer {
                 params,
                 seed,
             } => {
-                self.watch(video_id, playlist_id, params, seed).await;
+                self.watch(video_id, playlist_id, params, seed.map(|b| *b)).await;
             }
             PlayerCommand::QueuePlay { index } => {
                 let len = self.state.lock().unwrap().queue.len();
@@ -566,16 +573,18 @@ impl NativePlayer {
                 st.current_playlist_id = playlist_id.clone();
                 st.override_duration_sec = None;
                 st.shuffle = false;
-                if let Some(seed_track) = seed.map(|s| QueueTrack::from_seed(vid.clone(), s)) {
-                    st.queue = vec![seed_track];
+                let seed_track = seed.map(|s| QueueTrack::from_seed(vid.clone(), s));
+                if let Some(ref st_seed) = seed_track {
+                    st.queue = vec![st_seed.clone()];
                     st.current_index = Some(0);
                 }
                 if st.last_track_video_id.as_deref() != Some(vid.as_str()) {
                     st.like_status = LikeStatus::Indifferent;
                     st.last_track_video_id = Some(vid.clone());
                 }
-                watch_gen
+                (watch_gen, seed_track)
             };
+            let (watch_gen, seed_track) = watch_gen;
 
             self.audio.send(AudioCmd::Stop);
             self.publish_queue();
@@ -603,6 +612,17 @@ impl NativePlayer {
                         }
                         if let Some(found) = tracks.iter().position(|t| t.video_id == vid_for_next) {
                             selected_idx = found;
+                        }
+                        // Preserve album link and release year from the clicked UI item if /next omitted them.
+                        if let (Some(seed_t), Some(selected_track)) = (&seed_track, tracks.get_mut(selected_idx))
+                            && selected_track.video_id == seed_t.video_id
+                        {
+                            if selected_track.album.is_none() {
+                                selected_track.album = seed_t.album.clone();
+                            }
+                            if selected_track.year.is_none() {
+                                selected_track.year = seed_t.year.clone();
+                            }
                         }
                         let should_pre_resolve;
                         {
@@ -1223,6 +1243,28 @@ fn upsize_thumbnail(url: &str, size: u32) -> String {
     url.to_string()
 }
 
+fn is_valid_year(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() == 4
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && trimmed
+            .parse::<u16>()
+            .is_ok_and(|y| (1900..=2099).contains(&y))
+}
+
+fn extract_year_in_runs(runs: &[Value]) -> Option<String> {
+    for run in runs {
+        if run.get("navigationEndpoint").is_some() {
+            continue;
+        }
+        let text = run["text"].as_str().unwrap_or_default().trim();
+        if is_valid_year(text) {
+            return Some(text.to_string());
+        }
+    }
+    None
+}
+
 fn parse_links_in_runs(runs: &[Value]) -> (Vec<MediaLink>, Option<MediaLink>) {
     let mut artists = Vec::new();
     let mut album = None;
@@ -1299,6 +1341,7 @@ fn parse_queue_from_next(resp: &Value) -> (Vec<QueueTrack>, usize) {
         let short_runs = renderer["shortBylineText"]["runs"].as_array().map(Vec::as_slice).unwrap_or_default();
         let byline_runs = if !long_runs.is_empty() { long_runs } else { short_runs };
         let (artist_links, album) = parse_links_in_runs(byline_runs);
+        let year = extract_year_in_runs(byline_runs);
 
         let artists_text = {
             let short = text_of(&renderer["shortBylineText"]);
@@ -1332,6 +1375,7 @@ fn parse_queue_from_next(resp: &Value) -> (Vec<QueueTrack>, usize) {
             artists_text,
             artist_links,
             album,
+            year,
             thumbnail,
             duration_text,
             duration_sec,
@@ -1392,7 +1436,9 @@ mod tests {
                                                                                     }
                                                                                 }
                                                                             }
-                                                                        }
+                                                                        },
+                                                                        { "text": " • " },
+                                                                        { "text": "2013" }
                                                                     ]
                                                                 },
                                                                 "lengthText": { "runs": [{ "text": "3:20" }] },
@@ -1419,6 +1465,7 @@ mod tests {
         assert_eq!(tracks[0].artist_links.len(), 1);
         assert_eq!(tracks[0].artist_links[0].browse_id.as_deref(), Some("UCartist1"));
         assert_eq!(tracks[0].album.as_ref().and_then(|a| a.browse_id.as_deref()), Some("MPREalbum1"));
+        assert_eq!(tracks[0].year.as_deref(), Some("2013"));
         assert_eq!(tracks[0].duration_sec, 200.0);
     }
 

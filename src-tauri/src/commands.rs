@@ -18,6 +18,7 @@ const ALLOWED_ENDPOINTS: &[&str] = &[
     "search",
     "browse",
     "next",
+    "player",
     "music/get_search_suggestions",
     "like/like",
     "like/dislike",
@@ -44,6 +45,8 @@ pub struct SeedTrack {
     #[serde(default)]
     pub album: Option<SeedLink>,
     #[serde(default)]
+    pub year: Option<String>,
+    #[serde(default)]
     pub thumbnail: Option<String>,
     #[serde(default)]
     pub duration: Option<String>,
@@ -66,7 +69,7 @@ pub enum PlayerCommand {
         playlist_id: Option<String>,
         params: Option<String>,
         #[serde(default)]
-        seed: Option<SeedTrack>,
+        seed: Option<Box<SeedTrack>>,
     },
     Repeat,
     Shuffle,

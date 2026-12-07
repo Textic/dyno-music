@@ -17,8 +17,9 @@ const props = withDefaults(
     playlistBrowseId?: string;
     showIndex?: boolean;
     showAlbum?: boolean;
+    showYear?: boolean;
   }>(),
-  { showIndex: false, showAlbum: true },
+  { showIndex: false, showAlbum: true, showYear: false },
 );
 
 const emit = defineEmits<{ removed: [index: number] }>();
@@ -37,19 +38,33 @@ const open = useOpenItem();
 
 const hasPlays = computed(() => props.items.some((item) => Boolean(item.plays)));
 const hasAlbumColumn = computed(() => props.showAlbum && props.items.some((item) => Boolean(item.album?.name)));
+const hasYear = computed(() => props.showYear && props.items.some((item) => Boolean(item.year)));
 const hasDuration = computed(() => props.items.some((item) => Boolean(item.duration)));
 
 const rowGridClass = computed(() => {
-  if (hasAlbumColumn.value && hasPlays.value) {
-    return "grid-cols-[auto_minmax(0,1fr)_auto] sm:grid-cols-[auto_minmax(0,1fr)_auto_auto] lg:grid-cols-[auto_minmax(0,1.4fr)_minmax(0,1fr)_auto_auto]";
-  }
+  const classes = ["grid-cols-[auto_minmax(0,1fr)_auto]"];
+
   if (hasPlays.value) {
-    return "grid-cols-[auto_minmax(0,1fr)_auto] sm:grid-cols-[auto_minmax(0,1fr)_auto_auto]";
+    classes.push("sm:grid-cols-[auto_minmax(0,1fr)_auto_auto]");
   }
+
+  if (hasYear.value && hasPlays.value) {
+    classes.push("md:grid-cols-[auto_minmax(0,1fr)_auto_auto_auto]");
+  } else if (hasYear.value) {
+    classes.push("md:grid-cols-[auto_minmax(0,1fr)_auto_auto]");
+  }
+
   if (hasAlbumColumn.value) {
-    return "grid-cols-[auto_minmax(0,1fr)_auto] lg:grid-cols-[auto_minmax(0,1.4fr)_minmax(0,1fr)_auto]";
+    if (hasYear.value && hasPlays.value) {
+      classes.push("lg:grid-cols-[auto_minmax(0,1.4fr)_minmax(0,1fr)_auto_auto_auto]");
+    } else if (hasYear.value || hasPlays.value) {
+      classes.push("lg:grid-cols-[auto_minmax(0,1.4fr)_minmax(0,1fr)_auto_auto]");
+    } else {
+      classes.push("lg:grid-cols-[auto_minmax(0,1.4fr)_minmax(0,1fr)_auto]");
+    }
   }
-  return "grid-cols-[auto_minmax(0,1fr)_auto]";
+
+  return classes.join(" ");
 });
 
 const KIND_LABEL: Partial<Record<MediaItem["kind"], string>> = {
@@ -114,6 +129,7 @@ function activate(item: MediaItem): void {
           <template v-if="!item.videoId && KIND_LABEL[item.kind]">{{ KIND_LABEL[item.kind] }} • </template>
           <ArtistLinks v-if="item.artists.length" :artists="item.artists" />
           <template v-else>{{ item.subtitle }}</template>
+          <span v-if="showYear && item.year" class="tabular-nums md:hidden"> • {{ item.year }}</span>
           <span v-if="item.plays" class="sm:hidden"> • {{ item.plays }}</span>
         </p>
       </div>
@@ -128,6 +144,10 @@ function activate(item: MediaItem): void {
         </RouterLink>
         <span v-else-if="item.album?.name">{{ item.album.name }}</span>
       </p>
+
+      <span v-if="hasYear" class="hidden w-10 text-right text-xs text-ink-faint tabular-nums md:block">
+        {{ item.year }}
+      </span>
 
       <span v-if="hasPlays" class="hidden min-w-20 text-right text-xs text-ink-faint tabular-nums sm:block">
         {{ item.plays }}
