@@ -99,6 +99,68 @@ function isExplicit(badges: Json): boolean {
 }
 
 const DURATION = /^\d{1,2}(:\d{2}){1,2}$/;
+const PLAYS = /^(?:<\s*)?[\d.,]+(?:\s*[KMBT])?\s+(?:de\s+)?(?:plays?|views?|reproducciones|vistas)$/i;
+
+/** Extracts a play/view count like "55M plays" or "1.2B plays" from unlinked flex-column runs. */
+function playsIn(columns: Json[]): string | undefined {
+  for (const col of columns.slice(1)) {
+    for (const run of runs(col)) {
+      if (run.navigationEndpoint) continue;
+      const value = String(run.text ?? "").trim();
+      if (PLAYS.test(value)) return value.replace(/\u00a0/g, " ");
+    }
+    const whole = text(col).trim();
+    if (PLAYS.test(whole)) return whole.replace(/\u00a0/g, " ");
+  }
+  return undefined;
+}
+
+const COMPACT_MULTIPLIER: Record<string, number> = {
+  K: 1e3,
+  M: 1e6,
+  B: 1e9,
+  T: 1e12,
+};
+
+function parsePlayCount(raw: string): { value: number; approx: boolean } | null {
+  const cleaned = raw.replace(/\u00a0/g, " ").trim();
+  if (cleaned.startsWith("<")) return null;
+  const match = cleaned.match(/^([\d.,]+)\s*([KMBT])?\b/i);
+  if (!match) return null;
+  const [, numPart, suffix] = match;
+  if (suffix) {
+    const n = Number.parseFloat(numPart.replace(",", "."));
+    const mult = COMPACT_MULTIPLIER[suffix.toUpperCase()];
+    if (!Number.isFinite(n) || !mult) return null;
+    return { value: n * mult, approx: true };
+  }
+  const n = Number(numPart.replace(/[.,]/g, ""));
+  return Number.isFinite(n) ? { value: n, approx: false } : null;
+}
+
+function summarizeAlbumPlays(items: MediaItem[]): string | undefined {
+  let total = 0;
+  let approx = false;
+  let counted = 0;
+  for (const item of items) {
+    if (!item.plays) continue;
+    const parsed = parsePlayCount(item.plays);
+    if (!parsed) {
+      approx = true;
+      continue;
+    }
+    total += parsed.value;
+    approx ||= parsed.approx;
+    counted++;
+  }
+  if (!counted || total <= 0) return undefined;
+  let formatted: string;
+  if (total >= 1e9) formatted = `${(total / 1e9).toFixed(total >= 10e9 ? 0 : 1).replace(/\.0$/, "")}B`;
+  else if (total >= 1e6) formatted = `${(total / 1e6).toFixed(total >= 100e6 ? 0 : 1).replace(/\.0$/, "")}M`;
+  else if (total >= 1e3) formatted = `${(total / 1e3).toFixed(total >= 100e3 ? 0 : 1).replace(/\.0$/, "")}K`;
+  else formatted = Math.round(total).toLocaleString("en-US");
+  return `${approx ? "~" : ""}${formatted} plays`;
+}
 
 function playEndpointOf(overlay: Json): Json {
   return overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint;
@@ -145,6 +207,7 @@ export function parseListItem(r: Json): MediaItem | null {
     duration:
       text(r.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer?.text) ||
       subtitleRuns.map((run) => run.text).find((t: string) => DURATION.test(t)),
+    plays: playsIn(columns),
     setVideoId: r.playlistItemData?.playlistSetVideoId,
     explicit: isExplicit(r.badges),
   };
@@ -252,10 +315,14 @@ function parseResponsiveHeader(h: Json, browseId: string): PageHeader {
 }
 
 function parseArtistHeader(h: Json): PageHeader {
+  const monthly = text(h.monthlyListenerCount);
+  const rawSub = text(h.subscriptionButton?.subscribeButtonRenderer?.subscriberCountText);
+  const subscribers = rawSub ? (/\b(?:subscrib|suscript)/i.test(rawSub) ? rawSub : `${rawSub} subscribers`) : "";
   return {
     kind: "artist",
     title: text(h.title),
-    subtitle: text(h.monthlyListenerCount) || text(h.subscriptionButton?.subscribeButtonRenderer?.subscriberCountText),
+    subtitle: monthly || subscribers,
+    secondSubtitle: monthly && subscribers ? subscribers : undefined,
     description: text(h.description) || undefined,
     thumbnail: thumbnailOf(h.thumbnail, 1200),
     artists: [],
@@ -293,11 +360,13 @@ export function parseBrowse(raw: Json, browseId: string): BrowsePage {
   // Album tracks leave out what the header already says.
   if (header?.kind === "album") {
     const album = { name: header.title, browseId };
-    for (const item of shelves[0]?.items ?? []) {
+    const tracks = shelves[0]?.items ?? [];
+    for (const item of tracks) {
       if (!item.artists.length) item.artists = header.artists;
       item.thumbnail ??= header.thumbnail;
       item.album ??= album;
     }
+    header.plays ??= summarizeAlbumPlays(tracks);
   }
 
   // Playlists continue their track list; other pages continue with more shelves.

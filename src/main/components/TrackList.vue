@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { Ellipsis, Play } from "lucide-vue-next";
+import { computed } from "vue";
 import ArtistLinks from "@/main/components/ArtistLinks.vue";
 import CoverImage from "@/main/components/CoverImage.vue";
 import { browseRoute, useOpenItem } from "@/main/composables/useMedia";
@@ -34,6 +35,23 @@ const player = usePlayerStore();
 const ui = useUiStore();
 const open = useOpenItem();
 
+const hasPlays = computed(() => props.items.some((item) => Boolean(item.plays)));
+const hasAlbumColumn = computed(() => props.showAlbum && props.items.some((item) => Boolean(item.album?.name)));
+const hasDuration = computed(() => props.items.some((item) => Boolean(item.duration)));
+
+const rowGridClass = computed(() => {
+  if (hasAlbumColumn.value && hasPlays.value) {
+    return "grid-cols-[auto_minmax(0,1fr)_auto] sm:grid-cols-[auto_minmax(0,1fr)_auto_auto] lg:grid-cols-[auto_minmax(0,1.4fr)_minmax(0,1fr)_auto_auto]";
+  }
+  if (hasPlays.value) {
+    return "grid-cols-[auto_minmax(0,1fr)_auto] sm:grid-cols-[auto_minmax(0,1fr)_auto_auto]";
+  }
+  if (hasAlbumColumn.value) {
+    return "grid-cols-[auto_minmax(0,1fr)_auto] lg:grid-cols-[auto_minmax(0,1.4fr)_minmax(0,1fr)_auto]";
+  }
+  return "grid-cols-[auto_minmax(0,1fr)_auto]";
+});
+
 const KIND_LABEL: Partial<Record<MediaItem["kind"], string>> = {
   album: "Album",
   artist: "Artist",
@@ -56,8 +74,8 @@ function activate(item: MediaItem): void {
     <li
       v-for="(item, i) in items"
       :key="`${item.videoId ?? item.browseId}-${i}`"
-      class="group grid cursor-default grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-4 rounded-xl px-3 py-1.5 transition hover:bg-white/[0.07] lg:grid-cols-[auto_minmax(0,1.4fr)_minmax(0,1fr)_auto]"
-      :class="isCurrent(item) && 'bg-white/[0.07]'"
+      class="group grid cursor-default items-center gap-4 rounded-xl px-3 py-1.5 transition hover:bg-white/[0.07]"
+      :class="[rowGridClass, isCurrent(item) && 'bg-white/[0.07]']"
       @dblclick="activate(item)"
       @contextmenu="openTrackMenu($event, item, i)"
     >
@@ -96,21 +114,27 @@ function activate(item: MediaItem): void {
           <template v-if="!item.videoId && KIND_LABEL[item.kind]">{{ KIND_LABEL[item.kind] }} • </template>
           <ArtistLinks v-if="item.artists.length" :artists="item.artists" />
           <template v-else>{{ item.subtitle }}</template>
+          <span v-if="item.plays" class="sm:hidden"> • {{ item.plays }}</span>
         </p>
       </div>
 
-      <p class="hidden min-w-0 truncate text-xs text-ink-faint lg:block">
+      <p v-if="hasAlbumColumn" class="hidden min-w-0 truncate text-xs text-ink-faint lg:block">
         <RouterLink
-          v-if="showAlbum && item.album?.browseId"
+          v-if="item.album?.browseId"
           :to="browseRoute(item.album.browseId)"
           class="hover:text-ink hover:underline"
         >
           {{ item.album.name }}
         </RouterLink>
+        <span v-else-if="item.album?.name">{{ item.album.name }}</span>
       </p>
 
-      <div class="flex items-center gap-2">
-        <span class="w-10 text-right text-xs text-ink-faint tabular-nums">{{ item.duration }}</span>
+      <span v-if="hasPlays" class="hidden min-w-20 text-right text-xs text-ink-faint tabular-nums sm:block">
+        {{ item.plays }}
+      </span>
+
+      <div class="flex items-center justify-end gap-2">
+        <span v-if="hasDuration" class="w-10 text-right text-xs text-ink-faint tabular-nums">{{ item.duration }}</span>
         <button
           class="grid size-8 place-items-center rounded-full text-ink-faint opacity-0 transition group-hover:opacity-100 hover:bg-white/10 hover:text-ink focus-visible:opacity-100"
           aria-label="More options"

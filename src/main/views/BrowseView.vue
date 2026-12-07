@@ -110,7 +110,11 @@ onMounted(load);
       <div class="absolute inset-0 -z-10 bg-gradient-to-t from-night via-night/40 to-transparent" />
       <div class="max-w-3xl">
         <h1 class="text-6xl font-black tracking-tight drop-shadow-lg">{{ header.title }}</h1>
-        <p class="mt-2 text-sm text-ink-soft">{{ header.subtitle }}</p>
+        <p v-if="header.subtitle || header.secondSubtitle" class="mt-2 flex flex-wrap items-center gap-x-2 text-sm text-ink-soft">
+          <span v-if="header.subtitle">{{ header.subtitle }}</span>
+          <span v-if="header.subtitle && header.secondSubtitle" aria-hidden="true">•</span>
+          <span v-if="header.secondSubtitle" class="text-ink-faint">{{ header.secondSubtitle }}</span>
+        </p>
         <div class="mt-5 flex gap-3">
           <button
             v-if="header.playlistId"
@@ -154,7 +158,14 @@ onMounted(load);
         <p v-if="header.artists.length" class="mt-2 text-sm font-medium text-ink-soft">
           <ArtistLinks :artists="header.artists" />
         </p>
-        <p v-if="header.secondSubtitle" class="mt-1 text-xs text-ink-faint">{{ header.secondSubtitle }}</p>
+        <p
+          v-if="header.secondSubtitle || header.plays"
+          class="mt-1 flex flex-wrap items-center gap-x-1.5 text-xs text-ink-faint"
+        >
+          <span v-if="header.secondSubtitle">{{ header.secondSubtitle }}</span>
+          <span v-if="header.secondSubtitle && header.plays" aria-hidden="true">•</span>
+          <span v-if="header.plays" class="tabular-nums" title="Estimated total plays across album tracks">{{ header.plays }}</span>
+        </p>
         <p
           v-if="header.description"
           class="mt-3 max-w-2xl cursor-pointer text-sm whitespace-pre-line text-ink-soft select-text"

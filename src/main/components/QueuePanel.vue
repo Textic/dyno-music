@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Ellipsis, GripVertical, X } from "lucide-vue-next";
-import { nextTick, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import ArtistLinks from "@/main/components/ArtistLinks.vue";
 import CoverImage from "@/main/components/CoverImage.vue";
 import { queueEntryToMediaItem } from "@/main/composables/useMedia";
@@ -11,6 +11,7 @@ import EmptyState from "@/main/components/brand/EmptyState.vue";
 const player = usePlayerStore();
 const ui = useUiStore();
 const list = ref<HTMLElement | null>(null);
+const currentIndex = computed(() => player.queue.findIndex((e) => e.selected));
 
 /** Index being dragged and where it would land. */
 const dragFrom = ref<number | null>(null);
@@ -23,7 +24,7 @@ function onDrop(to: number): void {
   void player.queueMove(from, to);
 }
 
-// Bring the current track into view when the panel opens.
+// Bring the current track into view when the panel opens or advances.
 watch(
   () => ui.queueOpen,
   async (open) => {
@@ -32,6 +33,12 @@ watch(
     list.value?.querySelector("[data-current='true']")?.scrollIntoView({ block: "center" });
   },
 );
+
+watch(currentIndex, async (next, prev) => {
+  if (!ui.queueOpen || next < 0 || prev === undefined || next === prev) return;
+  await nextTick();
+  list.value?.querySelector("[data-current='true']")?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+});
 </script>
 
 <template>
@@ -64,12 +71,16 @@ watch(
 
       <ol ref="list" class="flex-1 overflow-y-auto px-2 pb-3">
         <li
-          v-for="entry in player.queue"
+          v-for="(entry, i) in player.queue"
           :key="`${entry.index}-${entry.videoId}`"
-          :data-current="entry.selected"
+          :data-current="entry.selected || undefined"
           draggable="true"
           class="group flex items-center gap-2.5 rounded-xl px-2 py-1.5 transition hover:bg-white/[0.07]"
-          :class="[entry.selected && 'bg-white/10', dragOver === entry.index && 'ring-1 ring-accent/60']"
+          :class="[
+            entry.selected && 'bg-white/10',
+            currentIndex > 0 && i < currentIndex && 'opacity-60 hover:opacity-100',
+            dragOver === entry.index && 'ring-1 ring-accent/60',
+          ]"
           @dblclick="player.queuePlay(entry.index)"
           @contextmenu="ui.openMenu($event, queueEntryToMediaItem(entry), { queueIndex: entry.index })"
           @dragstart="dragFrom = entry.index"
