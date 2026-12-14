@@ -221,6 +221,9 @@ struct CoordinatorState {
     like_status: LikeStatus,
     generation: u64,
     active_media: Option<Arc<BufferedMedia>>,
+    active_opus: bool,
+    active_duration_ms: u64,
+    active_loudness_db: Option<f32>,
     current_playlist_id: Option<String>,
     override_duration_sec: Option<f64>,
     last_track_video_id: Option<String>,
@@ -307,6 +310,9 @@ pub fn init(app: &AppHandle) -> Arc<NativePlayer> {
             like_status: LikeStatus::Indifferent,
             generation: 0,
             active_media: None,
+            active_opus: false,
+            active_duration_ms: 0,
+            active_loudness_db: None,
             current_playlist_id: saved.playlist_id,
             override_duration_sec: None,
             last_track_video_id: restored_video_id.clone(),
@@ -1077,6 +1083,9 @@ impl NativePlayer {
                 return;
             }
             st.active_media = Some(Arc::clone(&buffer));
+            st.active_opus = opus;
+            st.active_duration_ms = duration_ms;
+            st.active_loudness_db = loudness_db;
             if duration_ms > 0
                 && st
                     .current_index
@@ -1210,8 +1219,102 @@ impl NativePlayer {
                     Recovery::Ignore => {}
                 }
             }
+            AudioEvent::DeviceChanged {
+                generation,
+                position_sec,
+            } => {
+                let swap = {
+                    let mut st = self.state.lock().unwrap();
+                    if st.generation != generation
+                        || !matches!(st.status, PlayerStatus::Playing | PlayerStatus::Buffering)
+                    {
+                        None
+                    } else {
+                        st.audio_loaded = false;
+                        st.restored_position_sec = Some(position_sec);
+                        Some((
+                            st.current_index,
+                            st.active_media.clone(),
+                            st.active_opus,
+                            st.active_duration_ms,
+                            st.active_loudness_db,
+                        ))
+                    }
+                };
+                if let Some((idx, media_opt, opus, duration_ms, loudness_db)) = swap {
+                    eprintln!("[player] default audio output changed at {position_sec:.1}s; switching device");
+                    let this = Arc::clone(self);
+                    tauri::async_runtime::spawn(async move {
+                        this.hot_swap_output(
+                            generation,
+                            idx,
+                            media_opt,
+                            opus,
+                            duration_ms,
+                            loudness_db,
+                            position_sec,
+                        )
+                        .await;
+                    });
+                }
+            }
             AudioEvent::Error(err) => {
                 emit_ui(&self.app, "player://log", json!({ "level": "error", "message": err }));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn hot_swap_output(
+        self: &Arc<Self>,
+        generation: u64,
+        idx: Option<usize>,
+        media_opt: Option<Arc<BufferedMedia>>,
+        opus: bool,
+        duration_ms: u64,
+        loudness_db: Option<f32>,
+        position_sec: f64,
+    ) {
+        // Fast path: reopen a decoder on the already-buffered RAM blocks (0 network requests).
+        if let Some(buffer) = media_opt {
+            let buf_for_decode = Arc::clone(&buffer);
+            if let Ok(Ok(decoder)) =
+                tokio::task::spawn_blocking(move || open_decoder(&buf_for_decode, opus, duration_ms)).await
+            {
+                let still_active = {
+                    let mut st = self.state.lock().unwrap();
+                    if st.generation == generation
+                        && matches!(st.status, PlayerStatus::Playing | PlayerStatus::Buffering)
+                    {
+                        st.status = PlayerStatus::Playing;
+                        st.audio_loaded = true;
+                        st.restored_position_sec = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if still_active {
+                    let initial_position = (position_sec > 0.25).then(|| Duration::from_secs_f64(position_sec));
+                    self.audio.send(AudioCmd::Start {
+                        generation,
+                        decoder,
+                        loudness_db,
+                        initial_position,
+                        reopen_output: true,
+                    });
+                    self.publish_state(true);
+                    return;
+                }
+                return;
+            }
+        }
+
+        // Fallback if the in-memory buffer could not be reopened (e.g. evicted window or cancelled).
+        if let Some(i) = idx {
+            let still_active = self.state.lock().unwrap().generation == generation;
+            if still_active {
+                self.start_index_at(i, Some(position_sec), true).await;
             }
         }
     }
