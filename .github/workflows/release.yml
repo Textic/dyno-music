@@ -84,14 +84,21 @@ jobs:
       matrix:
         include:
           - platform: windows-latest
+            target: ""
             args: ""
-          - platform: macos-latest
+          # Cross-compile Apple Silicon on macos-15-intel to avoid GitHub's congested
+          # macos-latest ARM64 runner queue (which cancels jobs after ~15m without starting).
+          - platform: macos-15-intel
+            target: aarch64-apple-darwin
             args: --target aarch64-apple-darwin
           - platform: macos-15-intel
+            target: x86_64-apple-darwin
             args: --target x86_64-apple-darwin
           - platform: ubuntu-22.04
+            target: ""
             args: ""
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 40
 
     steps:
       - uses: actions/checkout@v4
@@ -113,11 +120,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin' || '' }}
+          targets: ${{ matrix.target }}
 
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+          key: ${{ matrix.target }}
 
       - run: npm ci
 

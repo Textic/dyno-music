@@ -21,7 +21,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-latest, macos-latest, ubuntu-22.04]
+        # Use macos-15-intel instead of macos-latest (ARM64 pool frequently queues >15m and cancels).
+        platform: [windows-latest, macos-15-intel, ubuntu-22.04]
     runs-on: ${{ matrix.platform }}
     # A stuck step would otherwise hold the check for GitHub's 6-hour limit.
     timeout-minutes: 30
@@ -47,6 +48,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: ${{ matrix.platform == 'macos-15-intel' && 'aarch64-apple-darwin' || '' }}
 
       - uses: swatinem/rust-cache@v2
         with:
@@ -61,3 +63,8 @@ jobs:
       - name: Compile the Rust side
         working-directory: src-tauri
         run: cargo clippy --locked --all-targets
+
+      - name: Verify macOS Apple Silicon cross-compilation
+        if: matrix.platform == 'macos-15-intel'
+        working-directory: src-tauri
+        run: cargo check --locked --target aarch64-apple-darwin
