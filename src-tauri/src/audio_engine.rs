@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
+use rodio::cpal::{self, DeviceId};
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
 
 use crate::opus_decoder::TrackDecoder;
@@ -36,12 +38,16 @@ pub enum AudioEvent {
     /// Playback remained stuck with zero progress while unpaused (e.g. WASAPI device invalidated
     /// after sleep/device switch or expired stream); coordinator should reopen output & resume.
     Stalled { generation: u64, position_sec: f64 },
+    /// The OS default output device changed (e.g. headphones plugged in / Bluetooth connected);
+    /// coordinator should seamlessly move playback to the new default device at `position_sec`.
+    DeviceChanged { generation: u64, position_sec: f64 },
     Error(String),
 }
 
 struct OutputSlot {
     sink: MixerDeviceSink,
     player: Player,
+    device_id: Option<DeviceId>,
 }
 
 pub struct AudioHandle {
@@ -130,14 +136,34 @@ fn compute_gain(volume_pct: f32, muted: bool, loudness_db: Option<f32>) -> f32 {
     (perceptual * replay_gain).clamp(0.0, 1.5)
 }
 
+fn default_output_device_id() -> Option<DeviceId> {
+    cpal::default_host()
+        .default_output_device()
+        .and_then(|dev| dev.id().ok())
+}
+
+fn device_changed(opened: &Option<DeviceId>, current: &Option<DeviceId>) -> bool {
+    match (opened, current) {
+        (Some(a), Some(b)) => a != b,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
 fn open_output() -> anyhow::Result<OutputSlot> {
+    let device_id = default_output_device_id();
     let sink = DeviceSinkBuilder::open_default_sink().map_err(|e| anyhow::anyhow!("audio output unavailable: {e}"))?;
     let player = Player::connect_new(sink.mixer());
-    Ok(OutputSlot { sink, player })
+    Ok(OutputSlot {
+        sink,
+        player,
+        device_id,
+    })
 }
 
 fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx: Sender<AudioEvent>) {
     const STALL_TIMEOUT: Duration = Duration::from_millis(1200);
+    const DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
     let mut output: Option<OutputSlot> = None;
     let mut volume_pct: f32 = 100.0;
@@ -147,6 +173,7 @@ fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx
     let mut has_track = false;
     let mut last_pos_ms: u64 = 0;
     let mut last_progress_at = Instant::now();
+    let mut last_device_check = Instant::now();
 
     let apply_volume = |slot: &Option<OutputSlot>, vol: f32, is_muted: bool, ldb: Option<f32>| {
         if let Some(out) = slot {
@@ -170,7 +197,12 @@ fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx
                     initial_position,
                     reopen_output,
                 } => {
-                    if reopen_output {
+                    let current_dev = default_output_device_id();
+                    if reopen_output
+                        || output
+                            .as_ref()
+                            .is_some_and(|slot| device_changed(&slot.device_id, &current_dev))
+                    {
                         output = None;
                     }
                     if output.is_none() {
@@ -182,6 +214,7 @@ fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx
                             }
                         }
                     }
+                    last_device_check = Instant::now();
                     active_gen = generation;
                     engine.generation.store(generation, Ordering::Relaxed);
                     loudness_db = track_loudness;
@@ -241,11 +274,26 @@ fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx
                     if has_track
                         && let Some(ref slot) = output
                     {
-                        slot.player.play();
                         let pos_ms = slot.player.get_pos().as_millis() as u64;
-                        last_pos_ms = pos_ms;
-                        last_progress_at = Instant::now();
-                        engine.sync_clock(pos_ms, true);
+                        let current_dev = default_output_device_id();
+                        last_device_check = Instant::now();
+                        if device_changed(&slot.device_id, &current_dev) {
+                            // Default output changed while paused (e.g. headphones plugged in):
+                            // switch straight to the new device instead of playing on the old one.
+                            has_track = false;
+                            output = None;
+                            last_pos_ms = pos_ms;
+                            engine.sync_clock(pos_ms, false);
+                            let _ = evt_tx.send(AudioEvent::DeviceChanged {
+                                generation: active_gen,
+                                position_sec: pos_ms as f64 / 1000.0,
+                            });
+                        } else {
+                            slot.player.play();
+                            last_pos_ms = pos_ms;
+                            last_progress_at = Instant::now();
+                            engine.sync_clock(pos_ms, true);
+                        }
                     } else {
                         let pos_ms = engine.position_anchor_ms.load(Ordering::Relaxed);
                         engine.sync_clock(pos_ms, false);
@@ -278,7 +326,12 @@ fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx
         }
 
         if has_track {
-            let mut stalled_at_ms = None;
+            enum PendingIssue {
+                None,
+                Stalled(u64),
+                DeviceChanged(u64),
+            }
+            let mut issue = PendingIssue::None;
             if let Some(ref slot) = output {
                 if slot.player.empty() {
                     has_track = false;
@@ -288,25 +341,64 @@ fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx
                     });
                 } else if !slot.player.is_paused() {
                     let pos_ms = slot.player.get_pos().as_millis() as u64;
-                    if pos_ms != last_pos_ms {
-                        last_pos_ms = pos_ms;
-                        last_progress_at = Instant::now();
-                        engine.sync_clock(pos_ms, true);
-                    } else if last_progress_at.elapsed() >= STALL_TIMEOUT {
-                        stalled_at_ms = Some(pos_ms);
+                    if last_device_check.elapsed() >= DEVICE_POLL_INTERVAL {
+                        last_device_check = Instant::now();
+                        let current_dev = default_output_device_id();
+                        if device_changed(&slot.device_id, &current_dev) {
+                            issue = PendingIssue::DeviceChanged(pos_ms);
+                        }
+                    }
+                    if matches!(issue, PendingIssue::None) {
+                        if pos_ms != last_pos_ms {
+                            last_pos_ms = pos_ms;
+                            last_progress_at = Instant::now();
+                            engine.sync_clock(pos_ms, true);
+                        } else if last_progress_at.elapsed() >= STALL_TIMEOUT {
+                            issue = PendingIssue::Stalled(pos_ms);
+                        }
                     }
                 }
             }
-            if let Some(pos_ms) = stalled_at_ms {
-                // Drop the dead OS audio sink so the coordinator's recovery reopens the current default device.
-                has_track = false;
-                output = None;
-                engine.sync_clock(pos_ms, false);
-                let _ = evt_tx.send(AudioEvent::Stalled {
-                    generation: active_gen,
-                    position_sec: pos_ms as f64 / 1000.0,
-                });
+            match issue {
+                PendingIssue::None => {}
+                PendingIssue::DeviceChanged(pos_ms) => {
+                    has_track = false;
+                    output = None;
+                    last_pos_ms = pos_ms;
+                    engine.sync_clock(pos_ms, false);
+                    let _ = evt_tx.send(AudioEvent::DeviceChanged {
+                        generation: active_gen,
+                        position_sec: pos_ms as f64 / 1000.0,
+                    });
+                }
+                PendingIssue::Stalled(pos_ms) => {
+                    // Drop the dead OS audio sink so the coordinator's recovery reopens the current default device.
+                    has_track = false;
+                    output = None;
+                    engine.sync_clock(pos_ms, false);
+                    let _ = evt_tx.send(AudioEvent::Stalled {
+                        generation: active_gen,
+                        position_sec: pos_ms as f64 / 1000.0,
+                    });
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_changed_handles_transitions_safely() {
+        let a = Some(DeviceId(cpal::default_host().id(), "monitor".into()));
+        let b = Some(DeviceId(cpal::default_host().id(), "headphones".into()));
+        assert!(!device_changed(&a, &a));
+        assert!(device_changed(&a, &b));
+        assert!(device_changed(&None, &b));
+        // Momentarily missing default device while OS switches endpoints must not trigger churn.
+        assert!(!device_changed(&a, &None));
+        assert!(!device_changed(&None, &None));
     }
 }
