@@ -2,7 +2,7 @@
   "name": "dyno-music",
   "private": true,
   "license": "MIT",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "type": "module",
   "scripts": {
     "dev": "npm run build:bridge && vite",
