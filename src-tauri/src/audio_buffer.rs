@@ -150,6 +150,12 @@ impl BufferedMedia {
         self.notify.notify_all();
     }
 
+    /// Returns the terminal download error if the stream aborted abnormally (e.g. HTTP 403),
+    /// or `None` for normal playback / manual cancellation.
+    pub fn stream_error(&self) -> Option<String> {
+        self.shared.lock().unwrap().error.clone()
+    }
+
     fn byte_len(&self) -> Option<u64> {
         self.shared.lock().unwrap().total_bytes
     }
@@ -192,7 +198,11 @@ impl Read for StreamReader {
         let mut st = self.media.shared.lock().unwrap();
         loop {
             if st.cancelled {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "stream cancelled"));
+                let msg = st.error.clone().unwrap_or_else(|| "stream cancelled".to_string());
+                // Never return ErrorKind::Interrupted: Symphonia's MediaSourceStream and
+                // std::io::Read::read_exact retry EINTR in a tight loop, freezing the audio thread
+                // and deadlocking cpal::Stream::drop().
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, msg));
             }
             if let Some(total) = st.total_bytes
                 && self.pos >= total
@@ -236,7 +246,6 @@ impl Read for StreamReader {
             }
 
             // Progressive fixed-block byte-range layout.
-            let total = st.total_bytes.unwrap_or(0);
             let idx = block_of(self.pos);
             if idx >= st.blocks.len() {
                 return Ok(0);
@@ -255,11 +264,10 @@ impl Read for StreamReader {
                     let n = available.len().min(buf.len());
                     buf[..n].copy_from_slice(&available[..n]);
                     self.pos += n as u64;
-                    if self.pos >= total && total > 0 {
-                        return Ok(n);
-                    }
                     return Ok(n);
                 }
+                // Guard against truncated progressive chunks so readers never block forever.
+                return Ok(0);
             }
 
             if let Some(err) = &st.error {
@@ -304,11 +312,11 @@ impl MediaSource for StreamReader {
 }
 
 async fn run_download_pool(media: Arc<BufferedMedia>, initial: StreamMedia, refresh: RefreshFn) {
-    let source = Arc::new(tokio::sync::RwLock::new(initial));
+    let is_hls = matches!(initial, StreamMedia::Hls { .. });
+    let source = Arc::new(tokio::sync::RwLock::new((initial, 0u32)));
     let refresh_lock = Arc::new(tokio::sync::Mutex::new(0u32));
 
     // HLS downloads segments sequentially so cumulative byte offsets remain monotonic.
-    let is_hls = matches!(&*source.read().await, StreamMedia::Hls { .. });
     let workers = if is_hls { 1 } else { WORKER_COUNT };
 
     let mut handles = Vec::with_capacity(workers);
@@ -421,7 +429,7 @@ fn claim_next_block(media: &BufferedMedia) -> Claim {
 
 async fn fetch_block(
     media: &BufferedMedia,
-    source: &Arc<tokio::sync::RwLock<StreamMedia>>,
+    source: &Arc<tokio::sync::RwLock<(StreamMedia, u32)>>,
     refresh: &RefreshFn,
     refresh_lock: &Arc<tokio::sync::Mutex<u32>>,
     idx: usize,
@@ -432,8 +440,9 @@ async fn fetch_block(
             anyhow::bail!("cancelled");
         }
 
-        let current = source.read().await.clone();
-        let res = match current {
+        let (current, req_gen) = source.read().await.clone();
+        let current_is_hls = matches!(current, StreamMedia::Hls { .. });
+        let res = match &current {
             StreamMedia::Progressive {
                 url,
                 size,
@@ -445,7 +454,7 @@ async fn fetch_block(
                 let chunk_sz = if idx == 0 { FIRST_BLOCK_BYTES } else { BLOCK_BYTES };
                 let end = (start + chunk_sz - 1).min(size.saturating_sub(1));
                 let mut req = http_client()
-                    .get(&url)
+                    .get(url)
                     .header(header::USER_AGENT, user_agent)
                     .header(header::RANGE, format!("bytes={start}-{end}"))
                     .timeout(REQUEST_TIMEOUT);
@@ -473,25 +482,49 @@ async fn fetch_block(
         match res {
             Ok(resp) if resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
                 let bytes = resp.bytes().await?;
-                let current_is_hls = matches!(&*source.read().await, StreamMedia::Hls { .. });
+                if !current_is_hls && bytes.is_empty() {
+                    attempts += 1;
+                    if attempts >= BLOCK_RETRIES {
+                        anyhow::bail!("stream returned empty progressive chunk at block {idx}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(300 * u64::from(attempts))).await;
+                    continue;
+                }
                 if current_is_hls {
                     return Ok(Bytes::from(hls::strip_mpeg_ts_if_needed(bytes.to_vec())));
                 }
                 return Ok(bytes);
             }
             Ok(resp) if resp.status() == reqwest::StatusCode::FORBIDDEN => {
-                // First 403 retry refreshes a fresh progressive URL at the same byte offset;
-                // second retry falls back to HLS.
+                // Serialize 403 refreshes across concurrent workers: if a sibling worker already
+                // rotated the source while our request was in flight, retry with the fresh URL.
                 let mut count = refresh_lock.lock().await;
+                if source.read().await.1 != req_gen {
+                    continue;
+                }
                 if *count < 2 {
                     *count += 1;
-                    let use_hls = *count >= 2;
+                    let use_hls = current_is_hls || *count >= 2;
                     if let Ok(next_media) = (refresh)(use_hls).await {
-                        let switched_to_hls = matches!(next_media, StreamMedia::Hls { .. });
-                        *source.write().await = next_media;
-                        if switched_to_hls && idx > 0 {
-                            anyhow::bail!("progressive stream truncated; restart via HLS");
+                        let compatible = match (&current, &next_media) {
+                            (
+                                StreamMedia::Progressive {
+                                    size: s1, opus: o1, ..
+                                },
+                                StreamMedia::Progressive {
+                                    size: s2, opus: o2, ..
+                                },
+                            ) => s1 == s2 && o1 == o2,
+                            (
+                                StreamMedia::Hls { segments: s1, .. },
+                                StreamMedia::Hls { segments: s2, .. },
+                            ) => s1.len() == s2.len(),
+                            _ => false,
+                        };
+                        if !compatible && idx > 0 {
+                            anyhow::bail!("progressive stream truncated; restart via fallback");
                         }
+                        *source.write().await = (next_media, req_gen + 1);
                         continue;
                     }
                 }
@@ -512,5 +545,59 @@ async fn fetch_block(
         }
 
         tokio::time::sleep(Duration::from_millis(300 * u64::from(attempts))).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use symphonia::core::io::MediaSourceStream;
+
+    fn dummy_buffer(blocks: Vec<Option<Bytes>>, total_bytes: u64) -> Arc<BufferedMedia> {
+        let len = blocks.len();
+        Arc::new(BufferedMedia {
+            shared: Mutex::new(SharedState {
+                blocks,
+                in_flight: vec![false; len],
+                hls_offsets: None,
+                total_bytes: Some(total_bytes),
+                want_block: 0,
+                readers: 1,
+                next_reader_id: 1,
+                reader_blocks: Vec::new(),
+                windowed: false,
+                cancelled: false,
+                finished: false,
+                error: None,
+            }),
+            notify: Condvar::new(),
+        })
+    }
+
+    #[test]
+    fn cancelled_reader_never_returns_interrupted_and_exits_read_exact() {
+        let media = dummy_buffer(vec![None; 2], 64 * 1024);
+        let mut reader = media.open_reader();
+        media.cancel();
+
+        let mut buf = [0u8; 16];
+        let err = reader.read_exact(&mut buf).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(media.stream_error(), None);
+
+        // Also ensure Symphonia's MediaSourceStream exits immediately instead of spinning.
+        let mut mss = MediaSourceStream::new(Box::new(media.open_reader()), Default::default());
+        let sym_err = symphonia::core::io::ReadBytes::read_u32(&mut mss).unwrap_err();
+        assert_ne!(sym_err.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn short_progressive_block_returns_eof_instead_of_hanging() {
+        let media = dummy_buffer(vec![Some(Bytes::from_static(b"abcd"))], 1024);
+        let mut reader = media.open_reader();
+        let mut buf = [0u8; 16];
+        assert_eq!(reader.read(&mut buf).unwrap(), 4);
+        assert_eq!(&buf[..4], b"abcd");
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
     }
 }

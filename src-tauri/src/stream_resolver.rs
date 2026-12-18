@@ -4,10 +4,10 @@
 //! 1. If `AudioQuality::High` is selected and the user is signed in, try `WEB_REMIX` + embedded
 //!    QuickJS (`js_solver`) first so Premium 256 kbps Opus (`itag 774`) or high-bitrate formats
 //!    are preferred.
-//! 2. Otherwise try the anonymous `VISIONOS` client (returns plain unciphered `itag 251`/`140`
-//!    URLs with full byte-range support on most networks).
-//! 3. Fall back to `IOS_PRODUCER` (plays Made-for-Kids tracks), `VISIONOS` HLS (`itag 234`),
-//!    or authenticated `WEB_REMIX` + `js_solver` (`signatureCipher` `sig` and `n`).
+//! 2. Primary fast progressive path: `IOS_PRODUCER` (plain unciphered `itag 140`/`139` URLs with
+//!    full byte-range seeking and no 1 MiB PO-token cutoff, plus HLS fallback in the same response).
+//! 3. Fall back to authenticated `WEB_REMIX` + `js_solver` (for account-gated tracks) or
+//!    `VISIONOS` HLS (`itag 234`/`233`) when progressive streams are unavailable or truncated.
 
 use std::sync::Arc;
 
@@ -213,25 +213,29 @@ fn extract_plain_progressive(
     anyhow::bail!("no progressive audio format available")
 }
 
-async fn resolve_visionos_hls(video_id: &str, visitor_data: &str) -> anyhow::Result<ResolvedStream> {
-    let resp = fetch_apple_player(video_id, visitor_data, &VISIONOS).await?;
-    resolve_visionos_hls_from_resp(&resp).await
+async fn resolve_apple_hls(
+    video_id: &str,
+    visitor_data: &str,
+    profile: &ClientProfile,
+) -> anyhow::Result<ResolvedStream> {
+    let resp = fetch_apple_player(video_id, visitor_data, profile).await?;
+    resolve_hls_from_resp(&resp, profile.ua).await
 }
 
-async fn resolve_visionos_hls_from_resp(resp: &Value) -> anyhow::Result<ResolvedStream> {
+async fn resolve_hls_from_resp(resp: &Value, user_agent: &str) -> anyhow::Result<ResolvedStream> {
     let master_url = resp["streamingData"]["hlsManifestUrl"]
         .as_str()
-        .ok_or_else(|| anyhow::anyhow!("no HLS manifest in visionOS response"))?;
+        .ok_or_else(|| anyhow::anyhow!("no HLS manifest in player response"))?;
     let formats = resp["streamingData"]["adaptiveFormats"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let aac = pick_audio_format(formats, 140);
+    let aac = pick_audio_format(formats, 140).or_else(|| pick_audio_format(formats, 139));
     let track_id = aac.and_then(|f| f["audioTrack"]["id"].as_str());
 
     let master_body = http_client()
         .get(master_url)
-        .header(header::USER_AGENT, VISIONOS_UA)
+        .header(header::USER_AGENT, user_agent)
         .timeout(std::time::Duration::from_secs(8))
         .send()
         .await?
@@ -240,10 +244,11 @@ async fn resolve_visionos_hls_from_resp(resp: &Value) -> anyhow::Result<Resolved
         .await?;
 
     let media_url = hls::find_audio_playlist(&master_body, "234", track_id)
-        .ok_or_else(|| anyhow::anyhow!("no AAC audio rendition (234) in HLS manifest"))?;
+        .or_else(|| hls::find_audio_playlist(&master_body, "233", track_id))
+        .ok_or_else(|| anyhow::anyhow!("no AAC audio rendition (234/233) in HLS manifest"))?;
     let media_body = http_client()
         .get(&media_url)
-        .header(header::USER_AGENT, VISIONOS_UA)
+        .header(header::USER_AGENT, user_agent)
         .timeout(std::time::Duration::from_secs(8))
         .send()
         .await?
@@ -260,7 +265,7 @@ async fn resolve_visionos_hls_from_resp(resp: &Value) -> anyhow::Result<Resolved
     Ok(ResolvedStream {
         media: StreamMedia::Hls {
             segments,
-            user_agent: VISIONOS_UA.to_string(),
+            user_agent: user_agent.to_string(),
         },
         duration_ms,
         loudness_db: loudness_from(resp, aac.unwrap_or(&Value::Null)),
@@ -419,46 +424,55 @@ pub async fn resolve_audio(
     let signed_in = ytm_api::current_session().is_some();
 
     if prefer_hls_fallback {
-        if signed_in
-            && let Ok(stream) = resolve_web_music(video_id, &visitor_data, quality, solver).await
-        {
+        if let Ok(stream) = resolve_apple_hls(video_id, &visitor_data, &IOS_PRODUCER).await {
             return Ok(stream);
         }
-        return resolve_visionos_hls(video_id, &visitor_data).await;
+        if let Ok(stream) = resolve_apple_hls(video_id, &visitor_data, &VISIONOS).await {
+            return Ok(stream);
+        }
+        if signed_in {
+            return resolve_web_music(video_id, &visitor_data, quality, solver).await;
+        }
+        anyhow::bail!("no HLS fallback audio stream available");
     }
 
     // Signed-in High quality checks web_music first for 256kbps Opus (itag 774).
-    if signed_in && quality == AudioQuality::High
+    if signed_in
+        && quality == AudioQuality::High
         && let Ok(stream) = resolve_web_music(video_id, &visitor_data, quality, solver).await
     {
         return Ok(stream);
     }
 
-    // Fast primary path: visionOS direct progressive URLs (plain, fast, full-range).
-    match fetch_apple_player(video_id, &visitor_data, &VISIONOS).await {
+    // Fast primary path: IOS_PRODUCER progressive URLs (plain, full-range seekable, no 1 MiB 403 cutoff).
+    match fetch_apple_player(video_id, &visitor_data, &IOS_PRODUCER).await {
         Ok(resp) => {
-            if let Ok(stream) = extract_plain_progressive(&resp, quality, VISIONOS_UA, None) {
+            if let Ok(stream) = extract_plain_progressive(&resp, quality, IOS_PRODUCER_UA, None) {
                 return Ok(stream);
             }
-            if let Ok(hls) = resolve_visionos_hls_from_resp(&resp).await {
+            if let Ok(hls) = resolve_hls_from_resp(&resp, IOS_PRODUCER_UA).await {
                 return Ok(hls);
             }
         }
-        Err(vision_err) => {
-            let msg = format!("{vision_err:#}");
-            eprintln!("[stream] visionOS failed for {video_id}: {msg}");
-            // Account-gated tracks skip anonymous iOS kids fallback and go directly to web_music.
+        Err(producer_err) => {
+            let msg = format!("{producer_err:#}");
+            eprintln!("[stream] IOS_PRODUCER failed for {video_id}: {msg}");
             if signed_in
                 && (msg.contains("LOGIN_REQUIRED") || msg.contains("UNPLAYABLE"))
                 && let Ok(stream) = resolve_web_music(video_id, &visitor_data, quality, solver).await
             {
                 return Ok(stream);
             }
-            if let Ok(kids) = fetch_apple_player(video_id, &visitor_data, &IOS_PRODUCER).await
-                && let Ok(stream) = extract_plain_progressive(&kids, quality, IOS_PRODUCER_UA, None)
-            {
-                return Ok(stream);
-            }
+        }
+    }
+
+    // Fallback: VISIONOS HLS (immune to progressive 1 MiB truncation), then web_music.
+    if let Ok(resp) = fetch_apple_player(video_id, &visitor_data, &VISIONOS).await {
+        if let Ok(hls) = resolve_hls_from_resp(&resp, VISIONOS_UA).await {
+            return Ok(hls);
+        }
+        if let Ok(stream) = extract_plain_progressive(&resp, quality, VISIONOS_UA, None) {
+            return Ok(stream);
         }
     }
 
@@ -466,7 +480,7 @@ pub async fn resolve_audio(
         return resolve_web_music(video_id, &visitor_data, quality, solver).await;
     }
 
-    resolve_visionos_hls(video_id, &visitor_data).await
+    resolve_apple_hls(video_id, &visitor_data, &VISIONOS).await
 }
 
 #[cfg(test)]

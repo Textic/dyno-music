@@ -328,14 +328,18 @@ pub fn init(app: &AppHandle) -> Arc<NativePlayer> {
     controller.publish_queue();
     controller.publish_state(true);
 
-    // Pre-warm TLS connections, visitorData, QuickJS solver, and the restored track's stream/like status.
+    // Pre-warm TLS connections, visitorData, and the restored track's stream/like status.
+    // Only pre-warm the QuickJS solver when High quality is selected while signed in; other
+    // modes resolve directly via IOS_PRODUCER without spinning up JS preprocessing on startup.
     let warm_solver = Arc::clone(&controller.solver);
     let warm_ctrl = Arc::clone(&controller);
     tauri::async_runtime::spawn(async move {
         let _ = ytm_api::current_visitor_data().await;
-        let _ = warm_solver.player().await;
+        let quality = settings::current(&warm_ctrl.app).audio_quality;
+        if ytm_api::current_session().is_some() && quality == AudioQuality::High {
+            let _ = warm_solver.player().await;
+        }
         if let Some(vid) = restored_video_id {
-            let quality = settings::current(&warm_ctrl.app).audio_quality;
             let _ = warm_ctrl.resolve_cached(&vid, quality, false).await;
             if let Ok(status) = fetch_like_status(&warm_ctrl.app, &vid).await {
                 let mut st = warm_ctrl.state.lock().unwrap();
@@ -417,7 +421,7 @@ impl NativePlayer {
                     }
                 };
                 if let Some((idx, resume_pos)) = start_req {
-                    self.start_index_at(idx, resume_pos, false).await;
+                    self.start_index_at(idx, resume_pos, false, false).await;
                 } else {
                     self.publish_state(true);
                 }
@@ -475,7 +479,7 @@ impl NativePlayer {
                         self.audio.send(AudioCmd::Resume);
                         self.publish_state(true);
                     }
-                    Action::Start(idx, resume_pos) => self.start_index_at(idx, resume_pos, false).await,
+                    Action::Start(idx, resume_pos) => self.start_index_at(idx, resume_pos, false, false).await,
                     Action::None => {}
                 }
             }
@@ -795,7 +799,7 @@ impl NativePlayer {
                 }
             };
 
-            let play_fut = self.load_and_play(watch_gen, vid, None, false);
+            let play_fut = self.load_and_play(watch_gen, vid, None, false, false);
             tokio::join!(queue_fut, play_fut);
             return;
         }
@@ -962,7 +966,7 @@ impl NativePlayer {
     }
 
     async fn start_index(self: &Arc<Self>, idx: usize) {
-        self.start_index_at(idx, None, false).await;
+        self.start_index_at(idx, None, false, false).await;
     }
 
     async fn start_index_at(
@@ -970,6 +974,7 @@ impl NativePlayer {
         idx: usize,
         resume_pos_sec: Option<f64>,
         reopen_output: bool,
+        prefer_hls: bool,
     ) {
         let initial_pos = resume_pos_sec.filter(|&p| p > 0.25).map(Duration::from_secs_f64);
         let (track_info, generation) = {
@@ -985,7 +990,7 @@ impl NativePlayer {
             st.override_duration_sec = None;
             st.audio_loaded = false;
             st.restored_position_sec = resume_pos_sec;
-            if !reopen_output {
+            if !reopen_output && !prefer_hls {
                 st.stall_recovery_count = 0;
             }
             if st.last_track_video_id.as_deref() != Some(item.video_id.as_str()) {
@@ -1018,7 +1023,7 @@ impl NativePlayer {
             }
         });
 
-        self.load_and_play(generation, track_info.video_id, initial_pos, reopen_output)
+        self.load_and_play(generation, track_info.video_id, initial_pos, reopen_output, prefer_hls)
             .await;
     }
 
@@ -1028,9 +1033,10 @@ impl NativePlayer {
         video_id: String,
         initial_position: Option<Duration>,
         reopen_output: bool,
+        prefer_hls: bool,
     ) {
         let quality = settings::current(&self.app).audio_quality;
-        let resolved = match self.resolve_cached(&video_id, quality, false).await {
+        let resolved = match self.resolve_cached(&video_id, quality, prefer_hls).await {
             Ok(s) => s,
             Err(err) => {
                 let title = {
@@ -1146,22 +1152,89 @@ impl NativePlayer {
 
     fn on_audio_event(self: &Arc<Self>, evt: AudioEvent) {
         match evt {
-            AudioEvent::Finished { generation } => {
-                let matches_active = self.state.lock().unwrap().generation == generation;
-                if !matches_active {
-                    return;
+            AudioEvent::Finished {
+                generation,
+                position_sec,
+            } => {
+                enum EndAction {
+                    Advance,
+                    RecoverFallback {
+                        idx: usize,
+                        video_id: String,
+                        err: String,
+                    },
+                    GiveUp(String),
+                    Ignore,
                 }
-                let this = Arc::clone(self);
-                tauri::async_runtime::spawn(async move {
-                    this.advance(false).await;
-                });
+                let action = {
+                    let mut st = self.state.lock().unwrap();
+                    if st.generation != generation {
+                        EndAction::Ignore
+                    } else if let Some(err) = st.active_media.as_ref().and_then(|m| m.stream_error()) {
+                        let recent = st.last_stall_at.is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+                        if !recent {
+                            st.stall_recovery_count = 0;
+                        }
+                        if st.stall_recovery_count >= 2 {
+                            st.status = PlayerStatus::Paused;
+                            st.audio_loaded = false;
+                            st.restored_position_sec = Some(position_sec);
+                            self.save_playback(&st);
+                            EndAction::GiveUp(err)
+                        } else if let Some(idx) = st.current_index
+                            && let Some(video_id) = st.queue.get(idx).map(|t| t.video_id.clone())
+                        {
+                            st.stall_recovery_count += 1;
+                            st.last_stall_at = Some(Instant::now());
+                            st.audio_loaded = false;
+                            if let Some(prev) = st.active_media.take() {
+                                prev.cancel();
+                            }
+                            EndAction::RecoverFallback { idx, video_id, err }
+                        } else {
+                            EndAction::GiveUp(err)
+                        }
+                    } else {
+                        EndAction::Advance
+                    }
+                };
+                match action {
+                    EndAction::Advance => {
+                        let this = Arc::clone(self);
+                        tauri::async_runtime::spawn(async move {
+                            this.advance(false).await;
+                        });
+                    }
+                    EndAction::RecoverFallback { idx, video_id, err } => {
+                        eprintln!("[player] stream failed mid-track at {position_sec:.1}s ({err}); retrying via HLS fallback");
+                        self.invalidate_stream_cache(&video_id);
+                        let this = Arc::clone(self);
+                        tauri::async_runtime::spawn(async move {
+                            this.start_index_at(idx, Some(position_sec), false, true).await;
+                        });
+                    }
+                    EndAction::GiveUp(err) => {
+                        emit_ui(
+                            &self.app,
+                            "player://log",
+                            json!({ "level": "error", "message": format!("Audio stream failed: {err}") }),
+                        );
+                        self.publish_state(true);
+                    }
+                    EndAction::Ignore => {}
+                }
             }
             AudioEvent::Stalled {
                 generation,
                 position_sec,
             } => {
                 enum Recovery {
-                    Restart { idx: usize, video_id: String, pos: f64 },
+                    Restart {
+                        idx: usize,
+                        video_id: String,
+                        pos: f64,
+                        prefer_hls: bool,
+                    },
                     GiveUp,
                     Ignore,
                 }
@@ -1183,6 +1256,7 @@ impl NativePlayer {
                         } else if let Some(idx) = st.current_index
                             && let Some(video_id) = st.queue.get(idx).map(|t| t.video_id.clone())
                         {
+                            let prefer_hls = st.active_media.as_ref().and_then(|m| m.stream_error()).is_some();
                             st.stall_recovery_count += 1;
                             st.last_stall_at = Some(Instant::now());
                             st.audio_loaded = false;
@@ -1193,6 +1267,7 @@ impl NativePlayer {
                                 idx,
                                 video_id,
                                 pos: position_sec,
+                                prefer_hls,
                             }
                         } else {
                             Recovery::Ignore
@@ -1200,12 +1275,17 @@ impl NativePlayer {
                     }
                 };
                 match recovery {
-                    Recovery::Restart { idx, video_id, pos } => {
+                    Recovery::Restart {
+                        idx,
+                        video_id,
+                        pos,
+                        prefer_hls,
+                    } => {
                         eprintln!("[player] audio stalled at {pos:.1}s; reopening output device and resuming");
                         self.invalidate_stream_cache(&video_id);
                         let this = Arc::clone(self);
                         tauri::async_runtime::spawn(async move {
-                            this.start_index_at(idx, Some(pos), true).await;
+                            this.start_index_at(idx, Some(pos), true, prefer_hls).await;
                         });
                     }
                     Recovery::GiveUp => {
@@ -1314,7 +1394,7 @@ impl NativePlayer {
         if let Some(i) = idx {
             let still_active = self.state.lock().unwrap().generation == generation;
             if still_active {
-                self.start_index_at(i, Some(position_sec), true).await;
+                self.start_index_at(i, Some(position_sec), true, false).await;
             }
         }
     }

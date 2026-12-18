@@ -7,6 +7,8 @@ import { usePlayerStore } from "@/main/stores/player";
  * interface and the GPU busy for nothing; lyrics only need to change line on time.
  */
 const TICK_MS = 250;
+/** Cap optimistic interpolation past the last backend update (Rust reports every ~900 ms). */
+const MAX_INTERPOLATION_SEC = 1.8;
 
 /**
  * Current position in seconds, interpolated between the bridge's ~1 s updates. Ticks only while
@@ -20,7 +22,7 @@ export function usePlaybackPosition() {
   function compute(): number {
     const { positionSec, status, track } = player.state;
     if (status !== "playing") return positionSec;
-    const elapsed = (performance.now() - player.stateReceivedAt) / 1000;
+    const elapsed = Math.min(Math.max(0, (performance.now() - player.stateReceivedAt) / 1000), MAX_INTERPOLATION_SEC);
     return Math.min(positionSec + elapsed, track?.durationSec || Infinity);
   }
 

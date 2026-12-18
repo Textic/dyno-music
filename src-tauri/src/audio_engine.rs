@@ -34,7 +34,7 @@ pub enum AudioCmd {
 }
 
 pub enum AudioEvent {
-    Finished { generation: u64 },
+    Finished { generation: u64, position_sec: f64 },
     /// Playback remained stuck with zero progress while unpaused (e.g. WASAPI device invalidated
     /// after sleep/device switch or expired stream); coordinator should reopen output & resume.
     Stalled { generation: u64, position_sec: f64 },
@@ -152,7 +152,9 @@ fn device_changed(opened: &Option<DeviceId>, current: &Option<DeviceId>) -> bool
 
 fn open_output() -> anyhow::Result<OutputSlot> {
     let device_id = default_output_device_id();
-    let sink = DeviceSinkBuilder::open_default_sink().map_err(|e| anyhow::anyhow!("audio output unavailable: {e}"))?;
+    let mut sink =
+        DeviceSinkBuilder::open_default_sink().map_err(|e| anyhow::anyhow!("audio output unavailable: {e}"))?;
+    sink.log_on_drop(false);
     let player = Player::connect_new(sink.mixer());
     Ok(OutputSlot {
         sink,
@@ -334,10 +336,12 @@ fn run_audio_thread(engine: Arc<AudioHandle>, cmd_rx: Receiver<AudioCmd>, evt_tx
             let mut issue = PendingIssue::None;
             if let Some(ref slot) = output {
                 if slot.player.empty() {
+                    let ended_sec = last_pos_ms as f64 / 1000.0;
                     has_track = false;
                     engine.sync_clock(0, false);
                     let _ = evt_tx.send(AudioEvent::Finished {
                         generation: active_gen,
+                        position_sec: ended_sec,
                     });
                 } else if !slot.player.is_paused() {
                     let pos_ms = slot.player.get_pos().as_millis() as u64;
