@@ -20,6 +20,8 @@ const LIB_JS: &str = include_str!("../assets/ejs/yt.solver.lib.min.js");
 const CORE_JS: &str = include_str!("../assets/ejs/yt.solver.core.min.js");
 
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
+const QJS_MAX_STACK_BYTES: usize = 8 * 1024 * 1024;
 const PLAYER_TTL: Duration = Duration::from_secs(3600);
 const JS_WATCHDOG: Duration = Duration::from_secs(60);
 
@@ -169,7 +171,10 @@ impl JsSolver {
             }
         }
         let (tx, rx) = crossbeam_channel::unbounded::<SolverJob>();
-        std::thread::Builder::new().name("dyno-jsc".into()).spawn(move || {
+        std::thread::Builder::new()
+            .name("dyno-jsc".into())
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn(move || {
             let mut loaded: Option<(PathBuf, Runtime, Context)> = None;
             loop {
                 match rx.recv_timeout(WORKER_IDLE_TIMEOUT) {
@@ -226,7 +231,7 @@ fn format_js_error(ctx: &rquickjs::Ctx, err: rquickjs::Error) -> anyhow::Error {
 
 fn preprocess_player(base: &str) -> anyhow::Result<String> {
     let rt = Runtime::new()?;
-    rt.set_max_stack_size(64 << 20);
+    rt.set_max_stack_size(QJS_MAX_STACK_BYTES);
     attach_watchdog(&rt);
     let ctx = Context::full(&rt)?;
     ctx.with(|ctx| {
@@ -248,7 +253,7 @@ fn preprocess_player(base: &str) -> anyhow::Result<String> {
 
 fn load_solver(script_path: &Path) -> anyhow::Result<(Runtime, Context)> {
     let rt = Runtime::new()?;
-    rt.set_max_stack_size(64 << 20);
+    rt.set_max_stack_size(QJS_MAX_STACK_BYTES);
     attach_watchdog(&rt);
     let ctx = Context::full(&rt)?;
 
@@ -268,7 +273,7 @@ fn load_solver(script_path: &Path) -> anyhow::Result<(Runtime, Context)> {
 
 fn compile_bytecode(pre: &str) -> anyhow::Result<Vec<u8>> {
     let rt = Runtime::new()?;
-    rt.set_max_stack_size(64 << 20);
+    rt.set_max_stack_size(QJS_MAX_STACK_BYTES);
     attach_watchdog(&rt);
     let ctx = Context::full(&rt)?;
     let src = format!("var _r = {{n: null, sig: null}};\n(function (_result) {{\n{pre}\n}})(_r);\n\0");
@@ -339,9 +344,11 @@ fn run_solve(
 }
 
 fn extract_player_id(iframe_api: &str) -> Option<String> {
+    // YouTube's iframe_api may escape forward slashes as `\/s\/player\/<id>\/`.
+    let normalized = iframe_api.replace("\\/", "/");
     let marker = "/s/player/";
-    let idx = iframe_api.find(marker)? + marker.len();
-    let rest = &iframe_api[idx..];
+    let idx = normalized.find(marker)? + marker.len();
+    let rest = &normalized[idx..];
     let end = rest.find('/')?;
     let id = &rest[..end];
     (!id.is_empty()).then(|| id.to_string())
@@ -371,6 +378,9 @@ mod tests {
     fn extracts_player_id_and_sts() {
         let iframe = r#"var scriptUrl = 'https://www.youtube.com/s/player/a1b2c3d4/player_ias.vflset/en_US/base.js';"#;
         assert_eq!(extract_player_id(iframe).as_deref(), Some("a1b2c3d4"));
+
+        let escaped = r#"var scriptUrl = 'https:\/\/www.youtube.com\/s\/player\/adc1f0ef\/www-widgetapi.vflset\/www-widgetapi.js';"#;
+        assert_eq!(extract_player_id(escaped).as_deref(), Some("adc1f0ef"));
 
         let js = r#"var x={signatureTimestamp:20145,other:1};"#;
         assert_eq!(extract_sts(js), Some(20145));
